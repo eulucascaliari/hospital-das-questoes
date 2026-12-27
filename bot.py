@@ -1,5 +1,6 @@
 import os
 import logging
+from html import escape
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes
@@ -18,6 +19,30 @@ SECTORS = {
     "enfermaria": ("🩺 Enfermaria", "Questões em consolidação e revisões programadas."),
     "alta": ("🏆 Sala de Alta", "Questões dominadas, acertadas repetidamente.")
 }
+
+# Pistas por enunciado: orientam o raciocínio sem citar a alternativa correta.
+HINTS = {
+    "Durante a ventilação mecânica invasiva, a pressão de platô é obtida preferencialmente por meio de:":
+        "Pressão estática é medida sem o efeito da resistência das vias aéreas. O que precisa acontecer com o movimento de ar para isso?",
+    "Em um paciente hospitalizado, qual achado deve levar à interrupção imediata da mobilização e reavaliação clínica?":
+        "Diferencie a resposta esperada ao exercício de um sinal de intolerância: considere a intensidade, a persistência e a repercussão clínica do achado.",
+    "Na avaliação da mecânica respiratória em ventilação controlada, a driving pressure é calculada por:":
+        "A driving pressure reflete só a pressão que distende o sistema respiratório a cada ciclo. Quais medidas estáticas marcam o início e o fim dessa distensão?",
+}
+DEFAULT_HINT = "Releia o enunciado, identifique o conceito central da pergunta e avalie se cada alternativa responde exatamente a ele."
+
+# Substitui justificativas já gravadas no banco que entregam parte da resposta.
+DISTRACTOR_OVERRIDES = {
+    ("Na avaliação da mecânica respiratória em ventilação controlada, a driving pressure é calculada por:", 2):
+        "Partir da PEEP e subtrair a pressão de pico resulta em valor negativo, que não representa uma pressão de distensão. Além disso, a pressão de pico sofre influência da resistência das vias aéreas.",
+}
+
+def question_body(q):
+    return (
+        f"📋 Caso nº {q['id']} • {q['subject']} • {q['difficulty']}\n\n"
+        f"{q['statement']}\n\n" +
+        "\n".join(f"{LETTERS[i]}) {opt}" for i, opt in enumerate(q["options"]))
+    )
 
 def main_menu():
     return InlineKeyboardMarkup([
@@ -42,7 +67,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🏥 *HOSPITAL DAS QUESTÕES*\n\nBem-vindo ao seu centro de treinamento em Fisioterapia!\n\n"
         "Escolha um setor para iniciar seu plantão. Cada questão é um caso clínico; "
-        "se errar, receberá a explicação e deverá tentar novamente antes de avançar.",
+        "se errar, receberá uma pista e deverá tentar novamente antes de avançar.",
         parse_mode="Markdown", reply_markup=main_menu()
     )
 
@@ -62,9 +87,7 @@ async def show_question(query, user_id, sector, context):
     context.user_data["active_sector"] = sector
     text = (
         f"{SECTORS[sector][0]}\n"
-        f"📋 Caso nº {q['id']} • {q['subject']} • {q['difficulty']}\n\n"
-        f"{q['statement']}\n\n" +
-        "\n".join(f"{LETTERS[i]}) {opt}" for i, opt in enumerate(q["options"])) +
+        f"{question_body(q)}"
         "\n\n🩺 Qual é sua conduta?"
     )
     # Respostas por botões ficam em uma mensagem separada para evitar duplicar opções.
@@ -108,33 +131,34 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         correct = answer == q["correct_index"]
         result = record_answer(user_id, qid, answer, correct)
         if not correct:
-            correct_letter = LETTERS[q["correct_index"]]
-            explanation = (
-                f"🚨 *CONDUTA INCORRETA — CASO NÃO LIBERADO*\n\n"
-                f"Resposta correta: *{correct_letter}) {q['options'][q['correct_index']]}*\n\n"
-                f"📚 *Raciocínio clínico:*\n{q['explanation']}\n\n"
-                f"🔎 *Por que sua resposta não foi adequada?*\n{q['distractor_explanations'][answer]}\n\n"
-                "O caso permanece em atendimento. Leia a explicação e tente novamente:"
+            # Nunca incluir aqui o gabarito nem q["explanation"].
+            # A contagem também evita que o Telegram recuse uma edição idêntica
+            # quando o estudante repete a mesma alternativa.
+            attempts = context.user_data.setdefault("wrong_attempts", {})
+            attempts[qid] = attempts.get(qid, 0) + 1
+            reason = DISTRACTOR_OVERRIDES.get((q["statement"], answer), q["distractor_explanations"][answer])
+            feedback = (
+                "🚨 <b>CONDUTA INCORRETA — CASO NÃO LIBERADO</b>\n\n"
+                f"{escape(question_body(q))}\n\n"
+                f"🔎 <b>Por que a alternativa {LETTERS[answer]} não é adequada?</b>\n{escape(reason)}\n\n"
+                f"💡 <b>Pista:</b>\n{escape(HINTS.get(q['statement'], DEFAULT_HINT))}\n\n"
+                f"🔁 Tentativa incorreta nº {attempts[qid]}. O caso permanece em atendimento. Tente novamente:"
             )
-            await query.edit_message_text(
-                explanation, parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton(f"Tentar novamente — {LETTERS[i]}", callback_data=f"answer:{qid}:{i}")]
-                    for i in range(len(q["options"]))
-                ])
-            )
+            await query.edit_message_text(feedback, parse_mode="HTML", reply_markup=answer_keyboard(qid))
         else:
             sector_now = result["sector"]
             xp = result["xp"]
+            context.user_data.get("wrong_attempts", {}).pop(qid, None)
             message = (
-                f"✅ *CONDUTA CORRETA!*\n\n"
-                f"📚 *Explicação:*\n{q['explanation']}\n\n"
+                "✅ <b>CONDUTA CORRETA!</b>\n\n"
+                f"Resposta correta: <b>{LETTERS[answer]}) {escape(q['options'][answer])}</b>\n\n"
+                f"📚 <b>Explicação:</b>\n{escape(q['explanation'])}\n\n"
                 f"⭐ +{xp} XP\n"
-                f"🗂️ Destino do caso: *{SECTORS[sector_now][0]}*\n\n"
+                f"🗂️ Destino do caso: <b>{SECTORS[sector_now][0]}</b>\n\n"
                 "O caso foi registrado no seu prontuário."
             )
             await query.edit_message_text(
-                message, parse_mode="Markdown",
+                message, parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➡️ Próximo caso", callback_data=f"sector:{context.user_data.get('active_sector', 'emergencia')}")],
                     [InlineKeyboardButton("🏥 Menu principal", callback_data="home")]
