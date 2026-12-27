@@ -23,11 +23,11 @@ SECTORS = {
 # Pistas por enunciado: orientam o raciocínio sem citar a alternativa correta.
 HINTS = {
     "Durante a ventilação mecânica invasiva, a pressão de platô é obtida preferencialmente por meio de:":
-        "Pressão estática é medida sem o efeito da resistência das vias aéreas. O que precisa acontecer com o movimento de ar para isso?",
+        "Pense na diferença entre mecânica estática e dinâmica: além das propriedades elásticas, que fatores podem interferir em uma medida?",
     "Em um paciente hospitalizado, qual achado deve levar à interrupção imediata da mobilização e reavaliação clínica?":
-        "Diferencie a resposta esperada ao exercício de um sinal de intolerância: considere a intensidade, a persistência e a repercussão clínica do achado.",
+        "Pense nos critérios de segurança: como distinguir uma adaptação fisiológica esperada de um sinal de que o organismo não está tolerando a atividade?",
     "Na avaliação da mecânica respiratória em ventilação controlada, a driving pressure é calculada por:":
-        "A driving pressure reflete só a pressão que distende o sistema respiratório a cada ciclo. Quais medidas estáticas marcam o início e o fim dessa distensão?",
+        "Pense na diferença entre os componentes elástico e resistivo da ventilação, e no que significa medir uma variação a partir de uma linha de base.",
 }
 DEFAULT_HINT = "Releia o enunciado, identifique o conceito central da pergunta e avalie se cada alternativa responde exatamente a ele."
 
@@ -74,11 +74,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🏥 Selecione o setor do hospital:", reply_markup=main_menu())
 
-async def show_question(query, user_id, sector, context):
-    q = get_question_for_sector(user_id, sector)
+async def show_question(query, user_id, sector, context, exclude_id=None):
+    q = get_question_for_sector(user_id, sector, exclude_id)
     if not q:
         await query.edit_message_text(
-            f"{SECTORS[sector][0]}\n\nNão há questões cadastradas neste setor no momento.\n"
+            f"{SECTORS[sector][0]}\n\nNão há {'outras ' if exclude_id else ''}questões neste setor no momento.\n"
             "Novos casos serão adicionados ao banco de questões.",
             reply_markup=main_menu()
         )
@@ -118,6 +118,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("sector:"):
         sector = data.split(":", 1)[1]
         await show_question(query, user_id, sector, context)
+        return
+
+    if data.startswith("next:"):
+        # O botão leva o id do caso recém-acertado, para não repeti-lo.
+        _, sector, previous_id = data.split(":")
+        await show_question(query, user_id, sector, context, exclude_id=int(previous_id))
         return
 
     if data.startswith("answer:"):
@@ -160,7 +166,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(
                 message, parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("➡️ Próximo caso", callback_data=f"sector:{context.user_data.get('active_sector', 'emergencia')}")],
+                    [InlineKeyboardButton("➡️ Próximo caso", callback_data=f"next:{context.user_data.get('active_sector', 'emergencia')}:{qid}")],
                     [InlineKeyboardButton("🏥 Menu principal", callback_data="home")]
                 ])
             )

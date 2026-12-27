@@ -1,8 +1,11 @@
+import os
 import sqlite3
 import json
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "data" / "hospital.db"
+# No Railway, RAILWAY_VOLUME_MOUNT_PATH aponta para o volume persistente, se houver um.
+DATA_DIR = Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or Path(__file__).parent / "data")
+DB_PATH = DATA_DIR / "hospital.db"
 
 def connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -70,32 +73,40 @@ def get_question(question_id):
     d["distractor_explanations"] = json.loads(d.pop("distractor_json"))
     return d
 
-def get_question_for_sector(telegram_id, sector):
+def get_question_for_sector(telegram_id, sector, exclude_id=None):
+    # ids começam em 1: 0 significa "não excluir nenhum".
+    skip = exclude_id or 0
     with connect() as c:
         if sector == "emergencia":
             row = c.execute("""
                 SELECT q.id FROM questions q
                 LEFT JOIN progress p ON p.question_id=q.id AND p.telegram_id=?
-                WHERE q.active=1 AND (p.question_id IS NULL OR p.wrong>=2 OR p.last_result='wrong')
+                WHERE q.active=1 AND q.id!=? AND (p.question_id IS NULL OR p.last_result='wrong')
                 ORDER BY COALESCE(p.wrong,0) DESC, q.id LIMIT 1
-            """, (telegram_id,)).fetchone()
+            """, (telegram_id, skip)).fetchone()
         elif sector == "uti":
             row = c.execute("""
                 SELECT q.id FROM questions q JOIN progress p ON p.question_id=q.id
-                WHERE p.telegram_id=? AND p.sector='uti' ORDER BY p.wrong DESC, q.weight DESC LIMIT 1
-            """, (telegram_id,)).fetchone()
+                WHERE p.telegram_id=? AND p.sector='uti' AND q.id!=? ORDER BY p.wrong DESC, q.weight DESC LIMIT 1
+            """, (telegram_id, skip)).fetchone()
         elif sector == "enfermaria":
             row = c.execute("""
                 SELECT q.id FROM questions q JOIN progress p ON p.question_id=q.id
-                WHERE p.telegram_id=? AND p.sector='enfermaria' ORDER BY p.next_review IS NULL, p.next_review LIMIT 1
-            """, (telegram_id,)).fetchone()
+                WHERE p.telegram_id=? AND p.sector='enfermaria' AND q.id!=?
+                ORDER BY p.next_review IS NULL, p.next_review,
+                    (SELECT MAX(a.id) FROM answer_log a WHERE a.telegram_id=p.telegram_id AND a.question_id=q.id)
+                LIMIT 1
+            """, (telegram_id, skip)).fetchone()
         else:
             row = c.execute("""
                 SELECT q.id FROM questions q JOIN progress p ON p.question_id=q.id
-                WHERE p.telegram_id=? AND p.sector='alta' ORDER BY q.id DESC LIMIT 1
-            """, (telegram_id,)).fetchone()
+                WHERE p.telegram_id=? AND p.sector='alta' AND q.id!=?
+                ORDER BY (SELECT MAX(a.id) FROM answer_log a WHERE a.telegram_id=p.telegram_id AND a.question_id=q.id)
+                LIMIT 1
+            """, (telegram_id, skip)).fetchone()
         if not row and sector == "emergencia":
-            row = c.execute("SELECT id FROM questions WHERE active=1 ORDER BY RANDOM() LIMIT 1").fetchone()
+            row = c.execute("SELECT id FROM questions WHERE active=1 AND id!=? ORDER BY RANDOM() LIMIT 1",
+                            (skip,)).fetchone()
     return get_question(row["id"]) if row else None
 
 def record_answer(telegram_id, question_id, chosen_index, correct):
