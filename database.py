@@ -13,8 +13,8 @@ DB_PATH = DATA_DIR / "hospital.db"
 LOCAL_TZ = timezone(timedelta(hours=-3))
 # Dias após o acerto inicial em que cada revisão é programada.
 REVIEW_DAYS = (1, 3, 7)
-# Acerto de primeira na Admissão adia só a 1ª revisão; as demais seguem REVIEW_DAYS.
-FIRST_TRY_DAYS = 2
+# Calendário de quem acerta de primeira na Admissão. progress.first_interval diz qual vale para o caso.
+FIRST_TRY_REVIEW_DAYS = (2, 4, 8)
 SCHEMA_VERSION = 2
 
 # Hierarquia obrigatória de atendimento.
@@ -351,7 +351,7 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None, att
         if origin == "admissao":
             if correct:
                 kind = "first_correct"
-                start_cycle(FIRST_TRY_DAYS if first_attempt else REVIEW_DAYS[0])
+                start_cycle(FIRST_TRY_REVIEW_DAYS[0] if first_attempt else REVIEW_DAYS[0])
             elif first_attempt:
                 kind = "retry"
                 p.update(sector="admissao", sector_errors=1, next_review=today.isoformat())
@@ -399,7 +399,7 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None, att
             else:
                 kind = "review"
                 first = local_date(datetime.fromisoformat(p["first_correct_at"]))
-                plan = (p["first_interval"], *REVIEW_DAYS[1:])
+                plan = FIRST_TRY_REVIEW_DAYS if p["first_interval"] == FIRST_TRY_REVIEW_DAYS[0] else REVIEW_DAYS
                 # Revisão atrasada mantém o intervalo até a próxima etapa.
                 p["next_review"] = max(
                     first + timedelta(days=plan[stage]),

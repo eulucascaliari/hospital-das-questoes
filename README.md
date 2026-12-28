@@ -29,7 +29,9 @@ Ordem obrigatória: UTI, Emergência, Admissão, Enfermaria. Por sessão: até 3
 | Sala de Alta | Continua, sem XP | Enfermaria |
 
 - A Emergência vinda da Admissão espera o fim dos casos da Admissão e fica disponível no mesmo dia. Os demais retornos são em outro dia.
-- Revisões no 1º, 3º e 7º dia após o acerto (acerto de primeira: 2º, 3º e 7º). Cada data é criada quando a anterior é cumprida; revisão atrasada mantém o intervalo.
+- Acerto de primeira na Admissão: revisões 2, 4 e 8 dias após o acerto. Demais caminhos: 1, 3 e 7 dias.
+- Cada data é criada quando a anterior é cumprida. Se uma revisão atrasa, a próxima respeita o intervalo planejado a partir do dia em que ela foi feita.
+- Casos já em andamento antes desta versão seguem em 1, 3 e 7 dias, sem mudar as datas já programadas.
 - O sorteio é feito entre os casos mais atrasados do setor, evitando o último exibido.
 - Cada tentativa fica registrada com data, setor de origem e destino. Erros são contados por setor de origem.
 - XP: +10 por acerto fora da Sala de Alta.

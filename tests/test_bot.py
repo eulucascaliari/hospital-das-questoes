@@ -165,7 +165,7 @@ class Progression(Base):
         self.assertEqual((r["sector"], r["next_review"], r["waiting"]), ("emergencia", "2027-01-13", False))
 
     def test_three_reviews_lead_to_discharge(self):
-        for first, dates in ((True, (2, 3, 7)), (False, (1, 3, 7))):
+        for first, dates in ((True, (2, 4, 8)), (False, (1, 3, 7))):
             qid = 1 if first else 2
             only(qid)
             if not first:
@@ -182,8 +182,15 @@ class Progression(Base):
     def test_late_reviews_keep_spacing(self):
         only(1)
         self.answer(1, True, day(0))
-        self.assertEqual(self.answer(1, True, day(10))["next_review"], "2027-01-21")  # +1 (2º para 3º dia)
-        self.assertEqual(self.answer(1, True, day(30))["next_review"], "2027-02-13")  # +4
+        self.assertEqual(self.answer(1, True, day(10))["next_review"], "2027-01-22")  # +2 (2º para 4º dia)
+        self.assertEqual(self.answer(1, True, day(30))["next_review"], "2027-02-13")  # +4 (4º para 8º dia)
+
+    def test_late_reviews_keep_spacing_on_other_paths(self):
+        only(1)
+        self.answer(1, False, day(0))
+        self.answer(1, True, day(0))
+        self.assertEqual(self.answer(1, True, day(10))["next_review"], "2027-01-22")  # +2 (1º para 3º dia)
+        self.assertEqual(self.answer(1, True, day(30))["next_review"], "2027-02-13")  # +4 (3º para 7º dia)
 
     def test_discharged_case(self):
         only(1)
@@ -402,6 +409,27 @@ class Migration(Base):
         p = db.get_progress(ANA, 1)
         self.assertEqual((p["first_interval"], p["awaiting_admission"]), (1, 0))
 
+    def test_cases_in_progress_keep_old_calendar(self):
+        """Casos abertos em produção: um antes da 1ª revisão, outro antes da 2ª."""
+        with sqlite3.connect(db.DB_PATH) as c:
+            c.executescript(OLD_SCHEMA + V1_UPGRADE)
+        db.init_db()
+        seed_questions()
+        with db.connect() as c:
+            c.execute("DELETE FROM progress")
+            for qid, stage, due in ((1, 0, day(1)), (2, 1, day(3))):
+                c.execute("""INSERT INTO progress(telegram_id, question_id, attempts, correct, sector,
+                             next_review, review_stage, first_correct_at) VALUES (?,?,1,1,'enfermaria',?,?,?)""",
+                          (ANA, qid, due.date().isoformat(), stage, day(0).isoformat()))
+            c.execute("UPDATE questions SET active=(id IN (1,2))")
+        db.init_db()
+        self.assertEqual([db.get_progress(ANA, q)["next_review"] for q in (1, 2)], ["2027-01-11", "2027-01-13"])
+        self.assertEqual(self.answer(1, True, day(1))["next_review"], "2027-01-13")
+        self.assertEqual(self.answer(1, True, day(3))["next_review"], "2027-01-17")
+        self.assertEqual(self.answer(2, True, day(3))["next_review"], "2027-01-17")
+        for qid in (1, 2):
+            self.assertEqual(self.answer(qid, True, day(7))["kind"], "discharge")
+
     def test_original_database_is_preserved(self):
         with sqlite3.connect(db.DB_PATH) as c:
             c.executescript(OLD_SCHEMA)
@@ -546,8 +574,8 @@ class Handlers(Base, unittest.IsolatedAsyncioTestCase):
 
     async def test_discharge_screen(self):
         only(1)
-        start = datetime.now(timezone.utc) - timedelta(days=7)
-        for n in (0, 2, 3, 7):
+        start = datetime.now(timezone.utc) - timedelta(days=8)
+        for n in (0, 2, 4, 8):
             self.answer(1, True, start + timedelta(days=n))
         text, _ = await self.send("sector:alta")
         self.assertIn("Alta em", text)
