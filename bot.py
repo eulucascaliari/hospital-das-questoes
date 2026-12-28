@@ -14,6 +14,8 @@ from database import (
 from seed import seed_questions
 
 logging.basicConfig(level=logging.INFO)
+# O httpx registra a URL de cada chamada, que contém o token do bot.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
