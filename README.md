@@ -16,32 +16,31 @@ Bot de estudos gamificado para residência em Fisioterapia.
 
 As metas são limitadas aos casos elegíveis hoje: com 1 caso na UTI, atendê-lo cumpre a meta; setor vazio não bloqueia.
 
-Ordem obrigatória: UTI, Emergência, Enfermaria, Admissão. Por sessão: até 3 casos da UTI, 2 da Emergência e 5 da Enfermaria (ou todos os pendentes, se forem menos). Um setor só abre depois dos mínimos dos anteriores. A Sala de Alta é prática livre. A sessão acaba com 2 horas sem atividade ou na virada do dia (Brasília).
+Ordem obrigatória: UTI, Emergência, Admissão, Enfermaria. Por sessão: até 3 casos da UTI e 2 da Emergência; Admissão e Enfermaria pedem tudo o que está disponível. As metas são limitadas aos casos elegíveis e setor vazio não bloqueia. A Sala de Alta é prática livre. A sessão acaba com 2 horas sem atividade ou na virada do dia (Brasília).
 
-## Classificação dos casos
+## Progressão dos casos
 | Setor atual | Acerto | Erro |
 |---|---|---|
-| Admissão (inédita) | Enfermaria, com revisões | Enfermaria |
-| Enfermaria | Avança revisões; na 3ª, alta | Reinicia o ciclo; 2º erro no setor: Emergência |
-| Emergência | Enfermaria, com revisões | 2º erro no setor: UTI |
-| UTI | 2 acertos em datas diferentes: Enfermaria | Zera a recuperação |
+| Admissão, 1ª tentativa | Enfermaria, 1ª revisão em 2 dias | 2ª tentativa no mesmo caso |
+| Admissão, 2ª tentativa | Enfermaria, revisão em 1 dia | Emergência |
+| Emergência | Enfermaria, revisão em 1 dia | UTI |
+| UTI | 2 acertos em datas diferentes: Enfermaria | Continua na UTI e zera a recuperação |
+| Enfermaria | Avança as revisões; na 3ª, alta | Emergência |
 | Sala de Alta | Continua, sem XP | Enfermaria |
 
-- A contagem de erros recomeça em cada setor; o histórico total é mantido.
-- Revisões em 1, 3 e 7 dias após o acerto; revisão atrasada mantém o intervalo até a seguinte.
-- Depois de uma resposta, o caso só volta em outro dia (na UTI, o 2º acerto é 2 dias depois).
+- A Emergência vinda da Admissão espera o fim dos casos da Admissão e fica disponível no mesmo dia. Os demais retornos são em outro dia.
+- Acerto de primeira na Admissão: revisões 2, 4 e 8 dias após o acerto. Demais caminhos: 1, 3 e 7 dias.
+- Cada data é criada quando a anterior é cumprida. Se uma revisão atrasa, a próxima respeita o intervalo planejado a partir do dia em que ela foi feita.
+- Casos já em andamento antes desta versão seguem em 1, 3 e 7 dias, sem mudar as datas já programadas.
 - O sorteio é feito entre os casos mais atrasados do setor, evitando o último exibido.
+- Cada tentativa fica registrada com data, setor de origem e destino. Erros são contados por setor de origem.
+- XP: +10 por acerto fora da Sala de Alta.
 - Não há lembretes automáticos.
-
-## Critérios de recuperação e XP
-- **Saída da UTI:** 2 acertos em datas diferentes. Um erro zera a contagem. O caso vai para a Enfermaria.
-- **Sala de Alta:** 3 revisões corretas em datas diferentes, contadas depois do acerto que inicia o ciclo. Acertos da UTI não contam.
-- **XP:** +10 por acerto fora da Sala de Alta. Não há bônus por mudar de setor ou receber alta.
 
 ## Persistência (SQLite)
 - O banco fica em `RAILWAY_VOLUME_MOUNT_PATH` ou em `./data`. Datas, sessão e histórico estão no banco.
 - **Sem volume persistente no Railway, todos os dados são apagados a cada nova implantação.** O bot registra um aviso no log ao iniciar.
-- Com volume, ative backups: a cópia `hospital.db.pre-v1.bak`, criada na migração, fica no mesmo volume.
+- Com volume, ative backups: a cópia `hospital.db.pre-v2.bak`, criada na migração, fica no mesmo volume.
 - Casos gravados pela versão anterior são reclassificados ao iniciar (UTI antiga, de um só erro, vai para a Enfermaria). Altas antigas são mantidas.
 
 ## Testes

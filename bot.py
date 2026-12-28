@@ -7,7 +7,7 @@ from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes
 )
 from database import (
-    DB_PATH, ERRORS_TO_ESCALATE, PRIORITY, QUOTAS, REVIEW_DAYS, UTI_RECOVERIES, init_db, get_or_create_user,
+    DB_PATH, PRIORITY, QUOTAS, REVIEW_DAYS, UTI_RECOVERIES, init_db, get_or_create_user,
     get_overview, get_blocker, get_stats, get_schedule, get_question_for_sector, record_answer,
     get_question, get_progress, get_review_history, next_review_date, local_date
 )
@@ -23,15 +23,15 @@ LETTERS = ["A", "B", "C", "D", "E"]
 SECTORS = {
     "uti": "🫀 UTI",
     "emergencia": "🚨 Emergência",
-    "enfermaria": "🩺 Enfermaria",
     "admissao": "🏥 Admissão",
+    "enfermaria": "🩺 Enfermaria",
     "alta": "🏆 Sala de Alta",
 }
 SECTOR_INFO = {
     "uti": f"sai com {UTI_RECOVERIES} acertos em datas diferentes",
-    "emergencia": "2 erros na Enfermaria",
-    "enfermaria": "erro na Admissão e revisões programadas",
-    "admissao": "questões inéditas",
+    "emergencia": "2 erros na Admissão ou 1 erro na Enfermaria",
+    "admissao": "questões inéditas, com até duas tentativas",
+    "enfermaria": "revisões programadas",
     "alta": f"{len(REVIEW_DAYS)} revisões corretas em datas diferentes, após o acerto inicial",
 }
 
@@ -85,10 +85,12 @@ def triage(user_id, name):
         f"🎯 <b>Prioridade agora: {SECTORS[recommended]}</b>" if recommended
         else "🎯 <b>Nenhum atendimento pendente hoje.</b>",
     ]
-    if recommended in QUOTAS and o["remaining"][recommended]:
+    if recommended and o["remaining"][recommended]:
         lines.append(f"Atendimentos obrigatórios neste setor: {o['remaining'][recommended]}")
     lines += ["", "<b>Casos pendentes</b>"]
     lines += [f"{SECTORS[key]}: {o['pending'][key]}" for key in PRIORITY]
+    if o["waiting"]:
+        lines.append(f"⏳ Emergência aguardando o fim da Admissão: {o['waiting']}")
     lines += [
         "",
         f"⭐ XP: {s['xp']}",
@@ -120,7 +122,7 @@ def sectors_screen(user_id):
 def schedule_text(user_id):
     o = get_overview(user_id)
     lines = ["📅 <b>MINHA PROGRAMAÇÃO</b>", "", "<b>Sessão atual (ordem obrigatória)</b>"]
-    for key, quota in QUOTAS.items():
+    for key in PRIORITY:
         done, left = o["attended"][key], o["remaining"][key]
         if left:
             status = f"{done} de {done + left} atendido(s)"
@@ -128,10 +130,9 @@ def schedule_text(user_id):
             status = f"✅ cumprido ({done} atendido(s))"
         else:
             status = "sem pendências"
-        lines.append(f"{SECTORS[key]}: {status}")
-    locked = get_blocker(user_id, "admissao")
-    lines.append(f"{SECTORS['admissao']}: {'🔒 bloqueada' if locked else 'liberada'} "
-                 f"({o['pending']['admissao']} inédita(s))")
+        lines.append(f"{'🔒 ' if get_blocker(user_id, key) and left else ''}{SECTORS[key]}: {status}")
+    if o["waiting"]:
+        lines.append(f"⏳ {o['waiting']} caso(s) da Emergência entram ao concluir a Admissão.")
     lines += ["", "<b>Próximas datas</b>"]
     upcoming = get_schedule(user_id)
     lines += [
@@ -142,11 +143,15 @@ def schedule_text(user_id):
 
 def case_status(item):
     """Situação de um caso no seu setor, sem revelar respostas."""
+    if item["sector"] == "admissao":
+        return "2ª tentativa"
     if item["sector"] == "uti":
         return f"recuperação {item['uti_correct']}/{UTI_RECOVERIES}"
-    if item["sector"] == "enfermaria" and item["first_correct_at"]:
+    if item["sector"] == "emergencia":
+        return "aguardando a Admissão" if item["awaiting_admission"] else "atendimento prioritário"
+    if item["first_correct_at"]:
         return f"revisão {item['review_stage'] + 1}/{len(REVIEW_DAYS)}"
-    return f"erros no setor {item['sector_errors']}/{ERRORS_TO_ESCALATE}"
+    return "retomar consolidação"
 
 def record_text(user_id):
     """Texto (HTML) do prontuário, usado pelo botão e por /prontuario."""
@@ -174,11 +179,19 @@ def record_text(user_id):
     ]
     if len(s["pending"]) > 10:
         lines.append(f"… e mais {len(s['pending']) - 10}.")
+    if s["errors_by_sector"]:
+        lines += ["", "<b>Erros por setor de origem</b>"]
+        lines += [f"{title}: {s['errors_by_sector'][key]}" for key, title in SECTORS.items()
+                  if key in s["errors_by_sector"]]
+        if None in s["errors_by_sector"]:
+            lines.append(f"Antes deste registro: {s['errors_by_sector'][None]}")
     if s["history"]:
-        lines += ["", "<b>Últimos atendimentos</b>"]
+        lines += ["", "<b>Últimas tentativas</b>"]
         for item in s["history"]:
             moment = datetime.fromisoformat(item["answered_at"] + "+00:00").isoformat()
             where = f" • {SECTORS[item['sector']]}" if item["sector"] else ""
+            if item["destination"] and item["destination"] != item["sector"]:
+                where += f" para {SECTORS[item['destination']]}"
             lines.append(f"• {format_date(moment)} • Caso nº {item['question_id']}{where} • "
                          f"{'✅' if item['is_correct'] else '❌'}")
     if s["discharges"]:
@@ -229,6 +242,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_triage(update)
 
+def option_rows(q, attempts):
+    # O número de tentativas vai no botão para que um toque repetido não conte duas vezes.
+    return [[button(f"{LETTERS[i]}) {option[:55]}", f"answer:{q['id']}:{i}:{attempts}")]
+            for i, option in enumerate(q["options"])]
+
 async def show_question(query, user_id, sector, context):
     blocker = get_blocker(user_id, sector)
     if blocker:
@@ -236,24 +254,27 @@ async def show_question(query, user_id, sector, context):
         return
     q = get_question_for_sector(user_id, sector, context.user_data.get("last_question"))
     if not q:
-        upcoming = next_review_date(user_id, sector) if sector in QUOTAS else None
+        upcoming = next_review_date(user_id, sector) if sector not in ("admissao", "alta") else None
         detail = f"\nPróximo atendimento: {format_date(upcoming)}." if upcoming else ""
+        overview = get_overview(user_id)
+        if sector == "emergencia" and overview["waiting"]:
+            detail += f"\n{overview['waiting']} caso(s) aguardam a conclusão da Admissão."
         rows = []
-        if get_overview(user_id)["recommended"]:
+        if overview["recommended"]:
             rows.append([button("▶️ Seguir para a prioridade", "next")])
         rows.append([button("🏥 Central de Triagem", "home")])
-        await edit(query, f"{SECTORS[sector]}\n\nSem casos pendentes neste setor.{detail}",
+        await edit(query, f"{SECTORS[sector]}\n\nSem casos disponíveis neste setor agora.{detail}",
                    InlineKeyboardMarkup(rows))
         return
     context.user_data["last_question"] = q["id"]
+    progress = get_progress(user_id, q["id"])
     text = (
         f"<b>{SECTORS[sector]}</b>\n"
         f"{case_header(user_id, q['id'])}"
         f"{escape(question_body(q))}"
         "\n\n🩺 Qual é sua conduta?"
     )
-    rows = [[button(f"{LETTERS[i]}) {option[:55]}", f"answer:{q['id']}:{i}")]
-            for i, option in enumerate(q["options"])]
+    rows = option_rows(q, progress["attempts"] if progress else 0)
     rows.append([button("🏥 Central de Triagem", "home")])
     await edit(query, text, InlineKeyboardMarkup(rows))
 
@@ -266,6 +287,9 @@ def destination(result):
     elif kind == "maintenance":
         lines.append("🏆 Caso já em alta (prática sem XP).")
     else:
+        if result["waiting"]:
+            lines.append("⏳ Será liberado quando você concluir os casos da Admissão.")
+            return "\n".join(lines)
         if kind == "review":
             lines.append(f"📅 Revisão {result['review_stage']} de {len(REVIEW_DAYS)} registrada.")
         elif kind == "recovered":
@@ -274,18 +298,32 @@ def destination(result):
         elif kind == "recovery":
             lines.append(f"🫀 Recuperação {result['uti_correct']} de {UTI_RECOVERIES}.")
         elif kind == "escalated":
-            lines.append(f"⚠️ {ERRORS_TO_ESCALATE} erros no setor anterior: o caso subiu de prioridade.")
-        lines.append(f"📅 Volta em {format_date(result['next_review'])}")
+            lines.append("⚠️ O caso subiu de prioridade.")
+        if date.fromisoformat(result["next_review"]) <= local_date(datetime.now().astimezone()):
+            lines.append("📅 Já disponível para atendimento.")
+        else:
+            lines.append(f"📅 Volta em {format_date(result['next_review'])}")
     return "\n".join(lines)
 
-async def answer_case(query, user_id, qid, answer):
+async def answer_case(query, user_id, qid, answer, attempt):
     q = get_question(qid)
     if not q or not 0 <= answer < len(q["options"]):
         await edit(query, "Este caso não está disponível.", home_keyboard())
         return
 
     correct = answer == q["correct_index"]
-    result = record_answer(user_id, qid, answer, correct)
+    if attempt is None:
+        # Botão da versão anterior: não pode valer como segunda tentativa.
+        progress = get_progress(user_id, qid)
+        if progress and progress["sector"] == "admissao":
+            attempt = -1
+    result = record_answer(user_id, qid, answer, correct, attempt=attempt)
+    if result["kind"] == "stale":
+        await edit(query, "⏳ Esta mensagem é antiga. A resposta não foi registrada.", InlineKeyboardMarkup([
+            [button("➡️ Continuar", "next")],
+            [button("🏥 Central de Triagem", "home")],
+        ]))
+        return
     if result["kind"] == "not_due":
         await edit(query,
                    f"⏳ O caso nº {qid} está programado para {format_date(result['next_review'])}.\n"
@@ -311,8 +349,14 @@ async def answer_case(query, user_id, qid, answer):
             f"{escape(question_body(q))}\n\n"
             f"🔎 <b>Por que a alternativa {LETTERS[answer]} não é adequada?</b>\n{escape(reason)}\n\n"
             f"💡 <b>Pista:</b>\n{escape(HINTS.get(q['statement'], DEFAULT_HINT))}\n\n"
-            f"{destination(result)}"
         )
+        if result["kind"] == "retry":
+            attempts = get_progress(user_id, qid)["attempts"]
+            await edit(query, message + "🔁 <b>Você tem uma segunda tentativa neste caso:</b>",
+                       InlineKeyboardMarkup(option_rows(q, attempts)
+                                            + [[button("🏥 Central de Triagem", "home")]]))
+            return
+        message += destination(result)
     await edit(query, message, InlineKeyboardMarkup([
         [button("➡️ Próximo caso", "next")],
         [button("🏥 Central de Triagem", "home")],
@@ -344,8 +388,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("sector:") and data.split(":", 1)[1] in SECTORS:
         await show_question(query, user_id, data.split(":", 1)[1], context)
     elif data.startswith("answer:"):
-        _, qid, answer = data.split(":")
-        await answer_case(query, user_id, int(qid), int(answer))
+        _, qid, answer, *attempt = data.split(":")
+        await answer_case(query, user_id, int(qid), int(answer), int(attempt[0]) if attempt else None)
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
