@@ -14,6 +14,8 @@ Bot de estudos gamificado para residência em Fisioterapia.
 ## Central de Triagem
 `/start` abre a Central: setor recomendado, pendências, XP, respondidas, aproveitamento e botões para Meu Prontuário, Consultar Setores e Minha Programação.
 
+As metas são limitadas aos casos elegíveis hoje: com 1 caso na UTI, atendê-lo cumpre a meta; setor vazio não bloqueia.
+
 Ordem obrigatória: UTI, Emergência, Enfermaria, Admissão. Por sessão: até 3 casos da UTI, 2 da Emergência e 5 da Enfermaria (ou todos os pendentes, se forem menos). Um setor só abre depois dos mínimos dos anteriores. A Sala de Alta é prática livre. A sessão acaba com 2 horas sem atividade ou na virada do dia (Brasília).
 
 ## Classificação dos casos
@@ -30,6 +32,11 @@ Ordem obrigatória: UTI, Emergência, Enfermaria, Admissão. Por sessão: até 3
 - Depois de uma resposta, o caso só volta em outro dia (na UTI, o 2º acerto é 2 dias depois).
 - O sorteio é feito entre os casos mais atrasados do setor, evitando o último exibido.
 - Não há lembretes automáticos.
+
+## Critérios de recuperação e XP
+- **Saída da UTI:** 2 acertos em datas diferentes. Um erro zera a contagem. O caso vai para a Enfermaria.
+- **Sala de Alta:** 3 revisões corretas em datas diferentes, contadas depois do acerto que inicia o ciclo. Acertos da UTI não contam.
+- **XP:** +10 por acerto fora da Sala de Alta. Não há bônus por mudar de setor ou receber alta.
 
 ## Persistência (SQLite)
 - O banco fica em `RAILWAY_VOLUME_MOUNT_PATH` ou em `./data`. Datas, sessão e histórico estão no banco.

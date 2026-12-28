@@ -89,7 +89,7 @@ class Transitions(Base):
         self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("recovery", "uti", "2027-01-12"))
         self.assertEqual(self.answer(1, True, day(0))["kind"], "not_due")
         r = self.answer(1, True, day(2))
-        self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("first_correct", "enfermaria", "2027-01-13"))
+        self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("recovered", "enfermaria", "2027-01-13"))
 
     def test_uti_error_resets_recovery(self):
         self.fresh()
@@ -258,6 +258,94 @@ class Triage(Base):
         with db.connect() as c:
             right, wrong = c.execute("SELECT SUM(is_correct), SUM(1-is_correct) FROM answer_log").fetchone()
         self.assertEqual((s["correct"], s["wrong"]), (right, wrong))
+
+class ThreeQuestions(Base):
+    """O banco atual de produção tem só 3 questões."""
+    def setUp(self):
+        super().setUp()
+        self.fresh()
+
+    def overview(self, when=T0):
+        return db.get_overview(ANA, when)
+
+    def test_empty_sectors_never_block(self):
+        o = self.overview()
+        self.assertEqual(o["remaining"], {"uti": 0, "emergencia": 0, "enfermaria": 0})
+        self.assertEqual((o["pending"]["admissao"], o["recommended"]), (3, "admissao"))
+        self.assertIsNone(db.get_blocker(ANA, "admissao", T0))
+        for sector in ("uti", "emergencia", "enfermaria", "alta"):
+            self.assertIsNone(db.get_question_for_sector(ANA, sector, now=T0))
+        for qid in (1, 2, 3):  # as três inéditas em sequência, inclusive com erro
+            self.assertNotIn(self.answer(qid, qid != 2, T0)["kind"], ("blocked", "not_due"))
+        o = self.overview()
+        self.assertEqual((o["recommended"], sum(o["pending"].values())), (None, 0))
+
+    def test_single_case_meets_goal_in_each_sector(self):
+        for sector in ("uti", "emergencia", "enfermaria"):
+            for correct in (True, False):
+                with db.connect() as c:
+                    for table in ("progress", "answer_log", "study_session"):
+                        c.execute(f"DELETE FROM {table}")
+                place(1, sector)
+                o = self.overview()
+                self.assertEqual((o["remaining"][sector], o["recommended"]), (1, sector))
+                self.assertEqual(db.get_blocker(ANA, "admissao", T0), sector)
+                self.assertEqual(self.answer(2, True, T0)["kind"], "blocked")
+                self.answer(1, correct, T0)
+                self.assertIsNone(db.get_blocker(ANA, "admissao", T0), (sector, correct))
+                self.assertEqual(self.overview()["recommended"], "admissao")
+
+    def test_goal_follows_available_cases(self):
+        for count in (1, 2, 3):
+            place(count, "uti")
+            self.assertEqual(self.overview()["remaining"]["uti"], count)
+        for qid in (1, 2, 3):
+            self.assertEqual(db.get_blocker(ANA, "admissao", T0), "uti")
+            self.answer(qid, True, T0)
+        self.assertIsNone(db.get_blocker(ANA, "admissao", T0))
+
+    def test_unavailable_cases_do_not_count(self):
+        place(1, "uti", due="2099-01-01")   # ainda não venceu
+        place(2, "emergencia")
+        with db.connect() as c:
+            c.execute("UPDATE questions SET active=0 WHERE id=2")  # desativada
+        self.assertEqual(self.overview()["remaining"], {"uti": 0, "emergencia": 0, "enfermaria": 0})
+        self.assertIsNone(db.get_blocker(ANA, "admissao", T0))
+
+    def in_new_process(self, correct, when, qid=1):
+        """Responde em um processo novo, como depois de reiniciar o bot."""
+        choice = RIGHT[qid] if correct else (RIGHT[qid] + 1) % 4
+        code = (
+            "import json, database as db; from datetime import datetime; db.init_db();"
+            f"r = db.record_answer({ANA}, {qid}, {choice}, {correct}, now=datetime.fromisoformat('{when.isoformat()}'));"
+            f"print(json.dumps([r['kind'], r['sector'], r['xp'], db.get_stats({ANA})['xp'], str(db.DB_PATH)]))"
+        )
+        env = {**os.environ, "RAILWAY_VOLUME_MOUNT_PATH": str(self.dir)}
+        out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+        *result, path = json.loads(out.stdout)
+        self.assertEqual(path, str(self.dir / "hospital.db"))
+        return tuple(result)
+
+    def test_uti_to_ward_to_discharge_across_restarts(self):
+        place(1, "uti")
+        steps = [
+            (0, ("recovery", "uti", 10, 10)),
+            (0, ("not_due", "uti", 0, 10)),
+            (2, ("recovered", "enfermaria", 10, 20)),
+            (3, ("review", "enfermaria", 10, 30)),
+            (5, ("review", "enfermaria", 10, 40)),
+            (5, ("not_due", "enfermaria", 0, 40)),
+            (9, ("discharge", "alta", 10, 50)),   # XP do acerto, sem bônus de alta
+            (10, ("maintenance", "alta", 0, 50)),
+        ]
+        for n, expected in steps:
+            self.assertEqual(self.in_new_process(True, day(n)), expected, f"dia {n}")
+        self.assertEqual(len({h["review_date"] for h in db.get_review_history(ANA, 1)}), 3)
+
+    def test_sector_changes_by_error_give_no_xp(self):
+        for n in range(6):
+            self.assertEqual(self.answer(1, False, day(n))["xp"], 0)
+        self.assertEqual((db.get_progress(ANA, 1)["sector"], db.get_stats(ANA)["xp"]), ("uti", 0))
 
 # Esquema da versão em produção antes desta mudança.
 OLD_SCHEMA = """

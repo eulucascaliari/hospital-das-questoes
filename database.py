@@ -264,7 +264,7 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None):
     """Registra uma resposta e aplica a classificação dos casos.
 
     "kind" do retorno: "blocked" e "not_due" (nada é gravado), "first_correct"
-    (inicia o ciclo), "review", "discharge", "maintenance" (caso já em alta),
+    (inicia o ciclo), "recovered" (saiu da UTI), "review", "discharge", "maintenance" (caso já em alta),
     "recovery" (1º acerto na UTI), "wrong", "escalated" ou "relapse" (saiu da alta).
     """
     now = now or utc_now()
@@ -346,7 +346,8 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None):
         elif origin == "uti":
             p["uti_correct"] += 1
             if p["uti_correct"] >= UTI_RECOVERIES:
-                kind = "first_correct"
+                # Sai da UTI; para a alta, as revisões começam do zero.
+                kind = "recovered"
                 start_cycle()
             else:
                 kind = "recovery"

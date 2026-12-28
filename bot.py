@@ -7,7 +7,7 @@ from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes
 )
 from database import (
-    ERRORS_TO_ESCALATE, PRIORITY, QUOTAS, REVIEW_DAYS, UTI_RECOVERIES, init_db, get_or_create_user,
+    DB_PATH, ERRORS_TO_ESCALATE, PRIORITY, QUOTAS, REVIEW_DAYS, UTI_RECOVERIES, init_db, get_or_create_user,
     get_overview, get_blocker, get_stats, get_schedule, get_question_for_sector, record_answer,
     get_question, get_progress, get_review_history, next_review_date, local_date
 )
@@ -26,11 +26,11 @@ SECTORS = {
     "alta": "🏆 Sala de Alta",
 }
 SECTOR_INFO = {
-    "uti": "dificuldade persistente; prioridade de recuperação",
+    "uti": f"sai com {UTI_RECOVERIES} acertos em datas diferentes",
     "emergencia": "2 erros na Enfermaria",
     "enfermaria": "erro na Admissão e revisões programadas",
     "admissao": "questões inéditas",
-    "alta": "3 revisões corretas em datas diferentes",
+    "alta": f"{len(REVIEW_DAYS)} revisões corretas em datas diferentes, após o acerto inicial",
 }
 
 # Pistas por enunciado: orientam o raciocínio sem citar a alternativa correta.
@@ -266,6 +266,9 @@ def destination(result):
     else:
         if kind == "review":
             lines.append(f"📅 Revisão {result['review_stage']} de {len(REVIEW_DAYS)} registrada.")
+        elif kind == "recovered":
+            lines.append(f"✅ Recuperação concluída: {UTI_RECOVERIES} acertos em datas diferentes. "
+                         f"Para a alta ainda faltam {len(REVIEW_DAYS)} revisões.")
         elif kind == "recovery":
             lines.append(f"🫀 Recuperação {result['uti_correct']} de {UTI_RECOVERIES}.")
         elif kind == "escalated":
@@ -367,6 +370,7 @@ def run():
         log.warning("SEM VOLUME PERSISTENTE: o banco SQLite será apagado na próxima implantação.")
     init_db()
     seed_questions()
+    log.info("Banco SQLite: %s (volume: %s)", DB_PATH, os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "nenhum")
     app = Application.builder().token(TOKEN).build()
     register_handlers(app)
     log.info("Hospital das Questões iniciado.")
