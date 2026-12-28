@@ -3,21 +3,39 @@
 Bot de estudos gamificado para residência em Fisioterapia.
 
 ## O que já está implementado
-- Menu com Emergência, UTI, Enfermaria e Sala de Alta.
+- Central de Triagem com Admissão, Enfermaria, Emergência, UTI e Sala de Alta.
 - Questões de múltipla escolha por botões.
-- Explicação após erro e repetição obrigatória da mesma questão.
+- Feedback conceitual após erro, sem gabarito e sem repetição obrigatória.
 - XP, histórico por usuário do Telegram e **Meu Prontuário** (aproveitamento geral e por disciplina, revisões pendentes, casos por setor, altas).
-- Revisão espaçada e Sala de Alta (regras abaixo).
+- Revisão espaçada, prioridades e Sala de Alta (regras abaixo).
 - SQLite local.
 - Três questões autorais demonstrativas para testar o fluxo.
 
-## Revisão espaçada e alta
-- O 1º acerto leva o caso à Enfermaria, com revisões em 1, 3 e 7 dias (calendário de Brasília). O caso só reaparece na data.
-- Revisão atrasada mantém o intervalo até a seguinte (2 e depois 4 dias).
-- Errar uma revisão (ou um caso em alta) leva à UTI e reinicia o ciclo.
-- A alta exige três revisões corretas, cada uma em uma data.
-- As datas ficam no SQLite; o bot não envia lembretes, o estudante vê as pendências no prontuário e na Enfermaria.
-- Na primeira execução da nova versão é criado o backup `hospital.db.pre-v1.bak`. Altas concedidas pela regra anterior são mantidas.
+## Central de Triagem
+`/start` abre a Central: setor recomendado, pendências, XP, respondidas, aproveitamento e botões para Meu Prontuário, Consultar Setores e Minha Programação.
+
+Ordem obrigatória: UTI, Emergência, Enfermaria, Admissão. Por sessão: até 3 casos da UTI, 2 da Emergência e 5 da Enfermaria (ou todos os pendentes, se forem menos). Um setor só abre depois dos mínimos dos anteriores. A Sala de Alta é prática livre. A sessão acaba com 2 horas sem atividade ou na virada do dia (Brasília).
+
+## Classificação dos casos
+| Setor atual | Acerto | Erro |
+|---|---|---|
+| Admissão (inédita) | Enfermaria, com revisões | Enfermaria |
+| Enfermaria | Avança revisões; na 3ª, alta | Reinicia o ciclo; 2º erro no setor: Emergência |
+| Emergência | Enfermaria, com revisões | 2º erro no setor: UTI |
+| UTI | 2 acertos em datas diferentes: Enfermaria | Zera a recuperação |
+| Sala de Alta | Continua, sem XP | Enfermaria |
+
+- A contagem de erros recomeça em cada setor; o histórico total é mantido.
+- Revisões em 1, 3 e 7 dias após o acerto; revisão atrasada mantém o intervalo até a seguinte.
+- Depois de uma resposta, o caso só volta em outro dia (na UTI, o 2º acerto é 2 dias depois).
+- O sorteio é feito entre os casos mais atrasados do setor, evitando o último exibido.
+- Não há lembretes automáticos.
+
+## Persistência (SQLite)
+- O banco fica em `RAILWAY_VOLUME_MOUNT_PATH` ou em `./data`. Datas, sessão e histórico estão no banco.
+- **Sem volume persistente no Railway, todos os dados são apagados a cada nova implantação.** O bot registra um aviso no log ao iniciar.
+- Com volume, ative backups: a cópia `hospital.db.pre-v1.bak`, criada na migração, fica no mesmo volume.
+- Casos gravados pela versão anterior são reclassificados ao iniciar (UTI antiga, de um só erro, vai para a Enfermaria). Altas antigas são mantidas.
 
 ## Testes
 `python -m unittest discover -s tests -v`

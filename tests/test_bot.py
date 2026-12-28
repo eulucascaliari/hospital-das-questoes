@@ -1,6 +1,7 @@
 """Testes dos fluxos principais, com banco temporário e sem acesso ao Telegram."""
 import json
 import os
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -47,103 +48,216 @@ class Base(unittest.TestCase):
         choice = RIGHT[qid] if correct else (RIGHT[qid] + 1) % 4
         return db.record_answer(user, qid, choice, correct, now=when)
 
-class ReviewCycle(Base):
+def add_questions(n):
+    """Acrescenta casos (ids 4 em diante), todos com resposta correta na alternativa 0."""
+    with db.connect() as c:
+        for i in range(n):
+            c.execute("""INSERT INTO questions(subject,difficulty,statement,options_json,correct_index,
+                         explanation,distractor_json) VALUES ('Extra','Básico',?,?,0,'EXPLICACAO',?)""",
+                      (f"Extra {i}", json.dumps(["a", "b", "c", "d"]), json.dumps(["ok", "não", "não", "não"])))
+    for qid in range(4, 4 + n):
+        RIGHT[qid] = 0
+
+def place(qid, sector, user=ANA, due="2000-01-01", first_correct=None):
+    """Coloca um caso já atendido em um setor, com data vencida."""
+    with db.connect() as c:
+        c.execute("""INSERT OR REPLACE INTO progress(telegram_id, question_id, attempts, wrong, sector,
+                     next_review, first_correct_at) VALUES (?, ?, 1, 1, ?, ?, ?)""",
+                  (user, qid, sector, due, first_correct))
+
+class Transitions(Base):
+    def state(self, qid=1, user=ANA):
+        p = db.get_progress(user, qid)
+        return p["sector"], p["sector_errors"]
+
+    def test_full_escalation_and_independent_counts(self):
+        self.fresh()
+        expected = [("enfermaria", 0), ("enfermaria", 1), ("emergencia", 0), ("emergencia", 1), ("uti", 0), ("uti", 1)]
+        for n, state in enumerate(expected):
+            self.answer(1, False, day(n))
+            self.assertEqual(self.state(), state, f"erro nº {n + 1}")
+        p = db.get_progress(ANA, 1)
+        self.assertEqual((p["wrong"], p["attempts"]), (6, 6))  # histórico geral preservado
+        with db.connect() as c:
+            self.assertEqual([r[0] for r in c.execute("SELECT sector FROM answer_log ORDER BY id")],
+                             ["admissao", "enfermaria", "enfermaria", "emergencia", "emergencia", "uti"])
+
+    def test_uti_exit_needs_two_dates(self):
+        self.fresh()
+        place(1, "uti")
+        r = self.answer(1, True, day(0))
+        self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("recovery", "uti", "2027-01-12"))
+        self.assertEqual(self.answer(1, True, day(0))["kind"], "not_due")
+        r = self.answer(1, True, day(2))
+        self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("first_correct", "enfermaria", "2027-01-13"))
+
+    def test_uti_error_resets_recovery(self):
+        self.fresh()
+        place(1, "uti")
+        self.answer(1, True, day(0))
+        r = self.answer(1, False, day(2))
+        self.assertEqual((r["sector"], r["uti_correct"]), ("uti", 0))
+        self.assertEqual(self.answer(1, True, day(3))["kind"], "recovery")
+
+    def test_emergency_success_returns_to_ward_with_zero_count(self):
+        self.fresh()
+        place(1, "emergencia")
+        r = self.answer(1, True, day(0))
+        self.assertEqual((r["kind"], *self.state()), ("first_correct", "enfermaria", 0))
+
     def test_schedule_and_discharge(self):
         self.fresh()
-        r = self.answer(1, True, day(0))
-        self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("first_correct", "enfermaria", "2027-01-11"))
-        r = self.answer(1, True, day(1))
-        self.assertEqual((r["kind"], r["next_review"]), ("review", "2027-01-13"))
-        r = self.answer(1, True, day(3))
-        self.assertEqual((r["kind"], r["next_review"]), ("review", "2027-01-17"))
-        r = self.answer(1, True, day(7))
-        self.assertEqual((r["kind"], r["sector"]), ("discharge", "alta"))
+        self.assertEqual(self.answer(1, True, day(0))["next_review"], "2027-01-11")
+        self.assertEqual(self.answer(1, True, day(1))["next_review"], "2027-01-13")
+        self.assertEqual(self.answer(1, True, day(3))["next_review"], "2027-01-17")
+        self.assertEqual(self.answer(1, True, day(7))["kind"], "discharge")
         history = db.get_review_history(ANA, 1)
         self.assertEqual([h["review_date"] for h in history], ["2027-01-11", "2027-01-13", "2027-01-17"])
-        self.assertEqual([h["discharged"] for h in history], [0, 0, 1])
-        self.assertTrue(db.get_progress(ANA, 1)["discharged_at"].startswith("2027-01-17"))
+        r = self.answer(1, True, day(8))
+        self.assertEqual((r["kind"], r["xp"], db.get_stats(ANA)["xp"]), ("maintenance", 0, 40))
+        r = self.answer(1, False, day(9))
+        self.assertEqual((r["kind"], *self.state()), ("relapse", "enfermaria", 0))
+
+    def test_review_errors_count_in_ward(self):
+        self.fresh()
+        self.answer(1, True, day(0))
+        r = self.answer(1, False, day(1))
+        self.assertEqual((r["sector"], r["sector_errors"], r["review_stage"]), ("enfermaria", 1, 0))
+        self.answer(1, True, day(2))  # novo ciclo; a contagem do setor continua
+        self.assertEqual(self.answer(1, False, day(3))["sector"], "emergencia")
 
     def test_immediate_repeats_do_nothing(self):
         self.fresh()
-        self.answer(1, True, day(0))
-        for _ in range(5):
-            self.assertEqual(self.answer(1, True, day(0))["kind"], "not_due")
-        self.assertEqual(self.answer(1, False, day(0))["kind"], "not_due")
-        p = db.get_progress(ANA, 1)
-        self.assertEqual((p["sector"], p["correct"], p["wrong"]), ("enfermaria", 1, 0))
-        self.assertEqual(db.get_stats(ANA, day(0))["xp"], 10)
+        self.answer(1, False, day(0))
+        for correct in (True, False, True):
+            self.assertEqual(self.answer(1, correct, day(0))["kind"], "not_due")
+        self.assertEqual(db.get_stats(ANA)["xp"], 0)
+        self.assertEqual(db.get_progress(ANA, 1)["attempts"], 1)
 
-    def test_case_hidden_until_due(self):
+    def test_late_review_and_local_date(self):
         self.fresh()
         self.answer(1, True, day(0))
-        self.assertIsNone(db.get_question_for_sector(ANA, "enfermaria", now=day(0)))
-        self.assertEqual(db.get_question_for_sector(ANA, "enfermaria", now=day(1))["id"], 1)
-        for qid in (2, 3):
-            self.answer(qid, True, day(0))
-        # Sem inéditos, a Emergência não sorteia casos agendados.
-        self.assertIsNone(db.get_question_for_sector(ANA, "emergencia", now=day(0)))
-
-    def test_local_calendar_day(self):
-        self.fresh()
+        self.assertEqual(self.answer(1, True, day(10))["next_review"], "2027-01-22")
         late = datetime(2027, 1, 11, 2, 30, tzinfo=timezone.utc)  # 10/01 23h30 em Brasília
-        self.assertEqual(self.answer(1, True, late)["next_review"], "2027-01-11")
-        self.assertEqual(self.answer(1, True, late + timedelta(hours=1))["kind"], "review")
+        self.assertEqual(self.answer(2, True, late)["next_review"], "2027-01-11")
 
-    def test_late_review_keeps_spacing(self):
+class Triage(Base):
+    def setUp(self):
+        super().setUp()
         self.fresh()
+        add_questions(12)  # ids 4 a 15
+        for qid in range(1, 5):
+            place(qid, "uti")
+        for qid in range(5, 8):
+            place(qid, "emergencia")
+        for qid in range(8, 10):
+            place(qid, "enfermaria")
+
+    def overview(self):
+        return db.get_overview(ANA, day(0))
+
+    def test_minimums_in_order(self):
+        o = self.overview()
+        self.assertEqual(o["pending"], {"uti": 4, "emergencia": 3, "enfermaria": 2, "admissao": 6})
+        self.assertEqual(o["recommended"], "uti")
+        for sector, blocker in (("emergencia", "uti"), ("enfermaria", "uti"), ("admissao", "uti")):
+            self.assertEqual(db.get_blocker(ANA, sector, day(0)), blocker)
+        for qid in (1, 2):
+            self.answer(qid, False, day(0))
+        self.assertEqual(self.overview()["recommended"], "uti")
+        self.answer(3, True, day(0))
+        self.assertEqual(self.overview()["recommended"], "emergencia")  # 1 caso da UTI segue pendente
+        self.assertIsNone(db.get_blocker(ANA, "emergencia", day(0)))
+        self.assertEqual(db.get_blocker(ANA, "admissao", day(0)), "emergencia")
+        for qid in (5, 6):
+            self.answer(qid, True, day(0))
+        self.assertEqual(self.overview()["recommended"], "enfermaria")
+        self.answer(8, True, day(0))
+        self.assertEqual(db.get_blocker(ANA, "admissao", day(0)), "enfermaria")
+        self.answer(9, True, day(0))
+        self.assertEqual(self.overview()["recommended"], "admissao")
+        self.assertIsNone(db.get_blocker(ANA, "admissao", day(0)))
+
+    def test_cannot_bypass_with_old_button(self):
+        for qid in (10, 5, 8):  # admissão, emergência e enfermaria
+            r = self.answer(qid, True, day(0))
+            self.assertEqual((r["kind"], r["blocker"]), ("blocked", "uti"))
+        self.assertIsNone(db.get_progress(ANA, 10))
+        self.assertEqual(db.get_stats(ANA)["xp"], 0)
+
+    def test_fewer_cases_than_minimum(self):
+        with db.connect() as c:
+            c.execute("DELETE FROM progress WHERE question_id IN (2,3,4,5,6,7)")
+            c.execute("DELETE FROM progress WHERE sector='enfermaria'")
+        self.assertEqual(self.overview()["remaining"], {"uti": 1, "emergencia": 0, "enfermaria": 0})
         self.answer(1, True, day(0))
-        self.assertEqual(self.answer(1, True, day(10))["next_review"], "2027-01-22")  # +2
-        self.assertEqual(self.answer(1, True, day(30))["next_review"], "2027-02-13")  # +4
+        self.assertEqual(self.overview()["recommended"], "admissao")
 
-    def test_wrong_review_goes_to_uti_and_restarts(self):
-        self.fresh()
-        self.answer(1, True, day(0))
-        self.answer(1, True, day(1))
-        r = self.answer(1, False, day(3))
-        self.assertEqual((r["kind"], r["sector"], r["next_review"]), ("relapse", "uti", None))
-        self.assertEqual(self.answer(1, False, day(3))["sector"], "uti")  # continua na UTI
-        r = self.answer(1, True, day(3))
-        self.assertEqual((r["kind"], r["review_stage"], r["next_review"]), ("first_correct", 0, "2027-01-14"))
+    def test_ward_reviews_are_capped_per_session(self):
+        with db.connect() as c:
+            c.execute("DELETE FROM progress")
+        for qid in range(1, 9):
+            place(qid, "enfermaria")
+        for qid in range(1, 6):
+            self.answer(qid, True, day(0))
+        o = self.overview()
+        self.assertEqual((o["pending"]["enfermaria"], o["recommended"]), (3, "admissao"))
 
-    def test_original_sector_rules_before_first_correct(self):
-        self.fresh()
-        self.assertEqual(self.answer(1, False, day(0))["sector"], "uti")
-        self.assertEqual(self.answer(1, False, day(0))["sector"], "emergencia")
+    def test_session_ends_after_idle_or_new_day(self):
+        for qid in (1, 2, 3):
+            self.answer(qid, True, day(0))
+        self.assertEqual(self.overview()["remaining"]["uti"], 0)
+        soon = db.get_overview(ANA, day(0) + timedelta(hours=1))
+        self.assertEqual(soon["remaining"]["uti"], 0)
+        later = db.get_overview(ANA, day(0) + timedelta(hours=4))
+        self.assertEqual(later["remaining"]["uti"], 1)
 
-    def test_wrong_after_discharge(self):
-        self.fresh()
-        for n in (0, 1, 3, 7):
-            self.answer(1, True, day(n))
-        self.assertEqual(self.answer(1, True, day(8))["kind"], "maintenance")
-        r = self.answer(1, False, day(9))
-        self.assertEqual((r["kind"], r["sector"]), ("relapse", "uti"))
-        self.assertEqual(sum(h["discharged"] for h in db.get_review_history(ANA, 1)), 1)  # histórico mantido
+    def test_users_are_isolated(self):
+        o = db.get_overview(BIA, day(0))
+        self.assertEqual((o["pending"]["uti"], o["pending"]["admissao"], o["recommended"]), (0, 15, "admissao"))
+        self.assertEqual(self.answer(10, True, day(0), user=BIA)["kind"], "first_correct")
 
-    def test_users_are_isolated_and_stats(self):
-        self.fresh()
-        self.answer(1, True, day(0))
-        self.answer(2, False, day(0))
-        s = db.get_stats(ANA, day(1))
-        self.assertEqual((s["xp"], s["answered"], s["correct"], s["wrong"], s["new"]), (10, 2, 1, 1, 1))
-        self.assertEqual(s["sectors"], {"emergencia": 0, "uti": 1, "enfermaria": 1, "alta": 0})
-        self.assertEqual([p["id"] for p in s["pending"]], [1])
-        self.assertEqual(len(s["subjects"]), 2)
-        other = db.get_stats(BIA, day(1))
-        self.assertEqual((other["xp"], other["answered"], other["pending"], other["new"]), (0, 0, [], 3))
-        self.assertIsNone(db.get_question_for_sector(BIA, "enfermaria", now=day(1)))
-        self.assertEqual(self.answer(1, True, day(0), user=BIA)["kind"], "first_correct")
+    def test_shuffle_keeps_dates_and_avoids_repeat(self):
+        place(1, "uti", due="1999-01-01")
+        self.assertEqual({db.get_question_for_sector(ANA, "uti", now=day(0))["id"] for _ in range(20)}, {1})
+        self.assertNotEqual(db.get_question_for_sector(ANA, "uti", exclude_id=1, now=day(0))["id"], 1)
+        seen = {db.get_question_for_sector(ANA, "admissao", now=day(0))["id"] for _ in range(200)}
+        self.assertEqual(seen, set(range(10, 16)))
+        for _ in range(50):
+            self.assertNotEqual(db.get_question_for_sector(ANA, "admissao", 12, day(0))["id"], 12)
 
-    def test_schedule_survives_process_restart(self):
-        self.fresh()
+    def test_survives_process_restart(self):
         self.answer(1, True, day(0))
         code = (
             "import json, database as db; from datetime import datetime; db.init_db();"
-            f"print(json.dumps([db.get_question_for_sector({ANA}, 'enfermaria', now=datetime.fromisoformat(t)) is not None"
-            f" for t in ('{day(0).isoformat()}', '{day(1).isoformat()}')]))"
+            f"o = db.get_overview({ANA}, datetime.fromisoformat('{day(0).isoformat()}'));"
+            "print(json.dumps([o['attended']['uti'], o['pending']['uti']]))"
         )
         env = {**os.environ, "RAILWAY_VOLUME_MOUNT_PATH": str(self.dir)}
         out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(out.stdout), [False, True])
+        self.assertEqual(json.loads(out.stdout), [1, 3])
+
+    def test_random_use_never_breaks_rules(self):
+        rng = random.Random(7)
+        with db.connect() as c:
+            c.execute("DELETE FROM progress")
+        now = T0
+        for _ in range(600):
+            now += timedelta(hours=rng.choice([0, 0, 1, 5, 24, 72]))
+            sector = rng.choice(list(bot.SECTORS))
+            q = db.get_question_for_sector(ANA, sector, now=now)
+            if not q:
+                continue
+            blocker = db.get_blocker(ANA, sector, now)
+            r = self.answer(q["id"], rng.random() < .7, now)
+            self.assertEqual(r["kind"] == "blocked", blocker is not None)
+            if r["kind"] == "discharge":
+                last = db.get_review_history(ANA, q["id"])[-3:]
+                self.assertEqual(len({h["review_date"] for h in last if h["is_correct"]}), 3)
+        s = db.get_stats(ANA, now)
+        with db.connect() as c:
+            right, wrong = c.execute("SELECT SUM(is_correct), SUM(1-is_correct) FROM answer_log").fetchone()
+        self.assertEqual((s["correct"], s["wrong"]), (right, wrong))
 
 # Esquema da versão em produção antes desta mudança.
 OLD_SCHEMA = """
@@ -182,12 +296,23 @@ class Migration(Base):
         db.init_db()
         seed_questions()
         db.init_db()  # reinicialização: não migra de novo
-        self.assertEqual(snapshot(db.DB_PATH), before)
+        after = snapshot(db.DB_PATH)
+        self.assertEqual((after[0], [r[:6] for r in after[2]]), (before[0], before[2]))  # XP e respostas
+        self.assertEqual([r[:5] for r in after[1]], [r[:5] for r in before[1]])  # contadores
         self.assertEqual(snapshot(self.dir / "hospital.db.pre-v1.bak"), before)
+        self.assertEqual([db.get_progress(ANA, q)["sector"] for q in (1, 2, 3)], ["enfermaria", "alta", "enfermaria"])
         self.assertEqual(db.get_progress(ANA, 1)["next_review"], "2027-01-06")
-        self.assertEqual(db.get_progress(ANA, 2)["sector"], "alta")
         self.assertIn("pela regra anterior", bot.record_text(ANA))
         self.assertEqual(self.answer(1, True, day(0))["kind"], "review")
+
+    def test_rows_written_by_old_version_after_rollback(self):
+        self.fresh()
+        with db.connect() as c:
+            c.execute("""INSERT INTO progress(telegram_id, question_id, attempts, correct, last_result, sector)
+                         VALUES (111, 1, 1, 1, 'correct', 'enfermaria')""")
+        db.init_db()
+        self.assertIsNotNone(db.get_progress(ANA, 1)["next_review"])
+        self.assertEqual(db.get_question_for_sector(ANA, "enfermaria", now=day(30))["id"], 1)
 
 class FakeTelegram(BaseRequest):
     """Responde à API do Telegram localmente e guarda o que o bot enviou."""
@@ -245,43 +370,58 @@ class Handlers(Base, unittest.IsolatedAsyncioTestCase):
         return reply["text"], buttons
 
     async def test_full_journey(self):
-        _, buttons = await self.send(command="/start")
-        self.assertIn("📊 Meu Prontuário", [b["text"] for b in buttons])
-        text, buttons = await self.send("sector:emergencia")
-        self.assertEqual(len(buttons), 4)
+        text, buttons = await self.send(command="/start")
+        self.assertIn("CENTRAL DE TRIAGEM", text)
+        self.assertEqual([b["text"] for b in buttons],
+                         ["▶️ Atender: 🏥 Admissão", "📊 Meu Prontuário", "🏥 Consultar Setores", "📅 Minha Programação"])
 
-        explanation = db.get_question(1)["explanation"]
-        text, buttons = await self.send("answer:1:1")
+        text, buttons = await self.send("next")
+        self.assertIn("Admissão", text)
+        first = int(buttons[0]["callback_data"].split(":")[1])
+        explanation = db.get_question(first)["explanation"]
+        text, buttons = await self.send(f"answer:{first}:{(RIGHT[first] + 1) % 4}")
         self.assertIn("CONDUTA INCORRETA", text)
         self.assertNotIn(explanation, text)
         self.assertNotIn("Resposta correta", text)
-        self.assertEqual(len(buttons), 4)
-
-        text, _ = await self.send("answer:1:0")
-        self.assertIn("1ª revisão", text)
-        text, _ = await self.send("answer:1:0")
-        self.assertIn("não foi registrada", text)
-        self.assertNotIn(explanation, text)
-        text, _ = await self.send("sector:enfermaria")
-        self.assertIn("Próxima revisão programada", text)
+        self.assertEqual([b["callback_data"] for b in buttons], ["next", "home"])
+        text, buttons = await self.send("next")  # segue para outro caso
+        self.assertNotEqual(int(buttons[0]["callback_data"].split(":")[1]), first)
 
         # Simula a chegada da data alterando o que está salvo no banco.
         with db.connect() as c:
             c.execute("UPDATE progress SET next_review='2000-01-01'")
+        text, _ = await self.send(command="/menu")
+        self.assertIn("Prioridade agora: 🩺 Enfermaria", text)
+        text, _ = await self.send("sector:admissao")
+        self.assertIn("ainda não está liberado", text)
+        text, _ = await self.send("sectors")
+        self.assertIn("🔒 <b>🏥 Admissão", text)
+        text, _ = await self.send("schedule")
+        self.assertIn("0 de 1 atendido", text)
         text, _ = await self.send(command="/prontuario")
-        self.assertIn("Revisões pendentes: 1", text)
-        self.assertIn("Aproveitamento: 50%", text)
-        text, buttons = await self.send("sector:enfermaria")
-        self.assertIn("Revisão 1 de 3", text)
-        self.assertNotIn(explanation, text)
+        for part in ("Revisões pendentes: 1", "Aproveitamento: 0%", "Últimos atendimentos", "Por disciplina"):
+            self.assertIn(part, text)
 
-        text, _ = await self.send("answer:1:2")
-        self.assertIn("encaminhado à UTI", text)
-        self.assertNotIn(explanation, text)
-        text, _ = await self.send("sector:uti")
-        self.assertIn("Caso nº 1", text)
-        text, _ = await self.send("stats")
-        self.assertIn("UTI: 1", text)
+    async def test_every_button_answers(self):
+        """Percorre todos os botões alcançáveis, em um hospital com casos em todos os setores."""
+        add_questions(3)
+        for qid, sector in ((1, "uti"), (2, "emergencia"), (3, "enfermaria"), (4, "alta")):
+            place(qid, sector)
+        _, buttons = await self.send(command="/start")
+        queue, seen = [b["callback_data"] for b in buttons], set()
+        while queue:
+            data = queue.pop(0)
+            if data in seen:
+                continue
+            seen.add(data)
+            before = len(self.api.sent)
+            _, buttons = await self.send(data)
+            self.assertEqual(len(self.api.sent), before + 1, f"botão sem resposta: {data}")
+            queue += [b["callback_data"] for b in buttons]
+        for data in ("home", "stats", "sectors", "schedule", "next", *(f"sector:{k}" for k in bot.SECTORS)):
+            self.assertIn(data, seen)
+        self.assertTrue(any(d.startswith("answer:") for d in seen))
+        await self.send("next:emergencia:1")  # botão de mensagem da versão atual em produção
 
     async def test_discharge_screen(self):
         start = datetime.now(timezone.utc) - timedelta(days=7)

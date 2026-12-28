@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import json
+import random
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +14,19 @@ LOCAL_TZ = timezone(timedelta(hours=-3))
 # Dias após o acerto inicial em que cada revisão é programada.
 REVIEW_DAYS = (1, 3, 7)
 SCHEMA_VERSION = 1
+
+# Hierarquia obrigatória de atendimento.
+PRIORITY = ("uti", "emergencia", "enfermaria", "admissao")
+# Mínimo por sessão. Na Enfermaria, é o teto de revisões programadas para a sessão.
+QUOTAS = {"uti": 3, "emergencia": 2, "enfermaria": 5}
+# Erros no setor atual que encaminham o caso ao setor seguinte.
+ESCALATION = {"enfermaria": "emergencia", "emergencia": "uti"}
+ERRORS_TO_ESCALATE = 2
+# A UTI exige esta quantidade de acertos, em datas diferentes, para liberar o caso.
+UTI_RECOVERIES = 2
+UTI_RECOVERY_INTERVAL = 2
+# Sem atividade por este tempo (ou mudando o dia), começa uma nova sessão.
+SESSION_IDLE = timedelta(hours=2)
 
 def utc_now():
     return datetime.now(timezone.utc)
@@ -74,14 +88,14 @@ def init_db():
     migrate()
 
 def migrate(now=None):
-    """Migração aditiva: só cria colunas/tabelas e agenda o que já existia."""
+    """Migração aditiva: cria colunas/tabelas e classifica o que já existia."""
+    now = now or utc_now()
     c = connect()
     c.isolation_level = None
     try:
-        if c.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
-            return
+        first_time = c.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
         # Cópia de segurança antes de alterar um banco que já tem histórico.
-        if c.execute("SELECT 1 FROM progress LIMIT 1").fetchone():
+        if first_time and c.execute("SELECT 1 FROM progress LIMIT 1").fetchone():
             backup_path = DB_PATH.with_name(DB_PATH.name + ".pre-v1.bak")
             if not backup_path.exists():
                 backup = sqlite3.connect(backup_path)
@@ -90,15 +104,16 @@ def migrate(now=None):
 
         c.execute("BEGIN IMMEDIATE")
         try:
-            columns = {r["name"] for r in c.execute("PRAGMA table_info(progress)")}
-            for name, definition in (
-                ("review_stage", "INTEGER NOT NULL DEFAULT 0"),
-                ("first_correct_at", "TEXT"),
-                ("discharged_at", "TEXT"),
-                ("relapsed", "INTEGER NOT NULL DEFAULT 0"),
+            for table, name, definition in (
+                ("progress", "review_stage", "INTEGER NOT NULL DEFAULT 0"),
+                ("progress", "first_correct_at", "TEXT"),
+                ("progress", "discharged_at", "TEXT"),
+                ("progress", "sector_errors", "INTEGER NOT NULL DEFAULT 0"),
+                ("progress", "uti_correct", "INTEGER NOT NULL DEFAULT 0"),
+                ("answer_log", "sector", "TEXT"),
             ):
-                if name not in columns:
-                    c.execute(f"ALTER TABLE progress ADD COLUMN {name} {definition}")
+                if name not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             c.execute("""
                 CREATE TABLE IF NOT EXISTS review_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,23 +125,14 @@ def migrate(now=None):
                     review_date TEXT NOT NULL,
                     reviewed_at TEXT NOT NULL
                 )""")
-            # Casos que já estavam na Enfermaria entram no ciclo: 1ª revisão um dia
-            # após o último acerto conhecido (ou hoje + 1, se não houver registro).
-            rows = c.execute("""
-                SELECT p.telegram_id, p.question_id,
-                    (SELECT MAX(a.answered_at) FROM answer_log a WHERE a.telegram_id=p.telegram_id
-                        AND a.question_id=p.question_id AND a.is_correct=1) AS last_correct
-                FROM progress p WHERE p.sector='enfermaria'
-            """).fetchall()
-            for r in rows:
-                if r["last_correct"]:
-                    moment = datetime.fromisoformat(r["last_correct"]).replace(tzinfo=timezone.utc)
-                else:
-                    moment = now or utc_now()
-                c.execute("""UPDATE progress SET first_correct_at=?, next_review=?, review_stage=0
-                             WHERE telegram_id=? AND question_id=?""",
-                          (moment.isoformat(), (local_date(moment) + timedelta(days=REVIEW_DAYS[0])).isoformat(),
-                           r["telegram_id"], r["question_id"]))
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS study_session (
+                    telegram_id INTEGER PRIMARY KEY,
+                    started_at TEXT NOT NULL,
+                    last_activity_at TEXT NOT NULL,
+                    after_answer_id INTEGER NOT NULL
+                )""")
+            _schedule_legacy_cases(c, now)
             c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             c.execute("COMMIT")
         except Exception:
@@ -134,6 +140,29 @@ def migrate(now=None):
             raise
     finally:
         c.close()
+
+def _schedule_legacy_cases(c, now):
+    """Encaixa no novo fluxo casos gravados pela versão anterior.
+
+    Todo caso fora da alta gravado por esta versão tem data; sem data, veio da
+    anterior (inclusive se ela voltou a rodar após um rollback). Roda a cada início.
+    """
+    rows = c.execute("""
+        SELECT p.telegram_id, p.question_id, p.sector, p.last_result,
+            (SELECT MAX(a.answered_at) FROM answer_log a WHERE a.telegram_id=p.telegram_id
+                AND a.question_id=p.question_id) AS last_answer
+        FROM progress p WHERE p.attempts>0 AND p.sector!='alta' AND p.next_review IS NULL
+    """).fetchall()
+    for r in rows:
+        moment = (datetime.fromisoformat(r["last_answer"]).replace(tzinfo=timezone.utc)
+                  if r["last_answer"] else now)
+        # Na regra antiga a UTI era um único erro: no novo fluxo isso é Enfermaria.
+        sector = "enfermaria" if r["sector"] == "uti" else r["sector"]
+        first_correct = moment.isoformat() if sector == "enfermaria" and r["last_result"] == "correct" else None
+        c.execute("""UPDATE progress SET sector=?, sector_errors=0, review_stage=0, uti_correct=0,
+                     first_correct_at=?, next_review=? WHERE telegram_id=? AND question_id=?""",
+                  (sector, first_correct, (local_date(moment) + timedelta(days=1)).isoformat(),
+                   r["telegram_id"], r["question_id"]))
 
 def get_or_create_user(telegram_id, name):
     with connect() as c:
@@ -149,39 +178,81 @@ def get_question(question_id):
     d["distractor_explanations"] = json.loads(d.pop("distractor_json"))
     return d
 
-def get_question_for_sector(telegram_id, sector, exclude_id=None, now=None):
-    # ids começam em 1: 0 significa "não excluir nenhum".
-    skip = exclude_id or 0
+def _touch_session(c, telegram_id, now):
+    """Retorna o id da última resposta anterior à sessão atual, abrindo outra se preciso."""
+    row = c.execute("SELECT * FROM study_session WHERE telegram_id=?", (telegram_id,)).fetchone()
+    if row:
+        last = datetime.fromisoformat(row["last_activity_at"])
+        if now - last <= SESSION_IDLE and local_date(now) == local_date(last):
+            c.execute("UPDATE study_session SET last_activity_at=? WHERE telegram_id=?",
+                      (max(now, last).isoformat(), telegram_id))
+            return row["after_answer_id"]
+    after = c.execute("SELECT COALESCE(MAX(id),0) FROM answer_log").fetchone()[0]
+    c.execute("""INSERT OR REPLACE INTO study_session(telegram_id, started_at, last_activity_at, after_answer_id)
+                 VALUES (?, ?, ?, ?)""", (telegram_id, now.isoformat(), now.isoformat(), after))
+    return after
+
+def _eligible(c, telegram_id, sector, today):
+    """Casos que o estudante pode atender hoje no setor, como (id, data programada)."""
+    if sector == "admissao":
+        sql = """SELECT q.id, '' FROM questions q WHERE q.active=1 AND NOT EXISTS (
+                     SELECT 1 FROM progress p WHERE p.question_id=q.id AND p.telegram_id=? AND p.attempts>0)"""
+        args = (telegram_id,)
+    elif sector == "alta":
+        sql = """SELECT q.id, '' FROM questions q JOIN progress p ON p.question_id=q.id
+                 WHERE p.telegram_id=? AND p.sector='alta' AND q.active=1"""
+        args = (telegram_id,)
+    else:
+        sql = """SELECT q.id, p.next_review FROM questions q JOIN progress p ON p.question_id=q.id
+                 WHERE p.telegram_id=? AND p.sector=? AND p.attempts>0 AND q.active=1 AND p.next_review<=?"""
+        args = (telegram_id, sector, today.isoformat())
+    return [(r[0], r[1]) for r in c.execute(sql, args)]
+
+def _overview(c, telegram_id, now):
+    today = local_date(now)
+    after = _touch_session(c, telegram_id, now)
+    pending = {s: len(_eligible(c, telegram_id, s, today)) for s in PRIORITY}
+    attended = {s: c.execute("""SELECT COUNT(DISTINCT question_id) FROM answer_log
+                                WHERE telegram_id=? AND sector=? AND id>?""",
+                             (telegram_id, s, after)).fetchone()[0] for s in PRIORITY}
+    remaining = {s: max(0, min(QUOTAS[s] - attended[s], pending[s])) for s in QUOTAS}
+    recommended = (
+        next((s for s in QUOTAS if remaining[s]), None)
+        or ("admissao" if pending["admissao"] else None)
+        or next((s for s in QUOTAS if pending[s]), None)
+    )
+    return {"pending": pending, "attended": attended, "remaining": remaining, "recommended": recommended}
+
+def _blocker(overview, sector):
+    """Setor prioritário que ainda impede o acesso a `sector` (ou None)."""
+    if sector not in PRIORITY:
+        return None  # Sala de Alta é prática opcional e não libera nenhum setor.
+    for higher in PRIORITY[:PRIORITY.index(sector)]:
+        if overview["remaining"][higher]:
+            return higher
+    return None
+
+def get_overview(telegram_id, now=None):
     with connect() as c:
-        if sector == "emergencia":
-            row = c.execute("""
-                SELECT q.id FROM questions q
-                LEFT JOIN progress p ON p.question_id=q.id AND p.telegram_id=?
-                WHERE q.active=1 AND q.id!=? AND (p.question_id IS NULL OR p.last_result='wrong')
-                ORDER BY COALESCE(p.wrong,0) DESC, q.id LIMIT 1
-            """, (telegram_id, skip)).fetchone()
-        elif sector == "uti":
-            row = c.execute("""
-                SELECT q.id FROM questions q JOIN progress p ON p.question_id=q.id
-                WHERE p.telegram_id=? AND p.sector='uti' AND q.id!=? ORDER BY p.wrong DESC, q.weight DESC LIMIT 1
-            """, (telegram_id, skip)).fetchone()
-        elif sector == "enfermaria":
-            row = c.execute("""
-                SELECT q.id FROM questions q JOIN progress p ON p.question_id=q.id
-                WHERE p.telegram_id=? AND p.sector='enfermaria' AND q.id!=?
-                    AND q.active=1 AND p.next_review<=?
-                ORDER BY p.next_review,
-                    (SELECT MAX(a.id) FROM answer_log a WHERE a.telegram_id=p.telegram_id AND a.question_id=q.id)
-                LIMIT 1
-            """, (telegram_id, skip, local_date(now or utc_now()).isoformat())).fetchone()
-        else:
-            row = c.execute("""
-                SELECT q.id FROM questions q JOIN progress p ON p.question_id=q.id
-                WHERE p.telegram_id=? AND p.sector='alta' AND q.id!=?
-                ORDER BY (SELECT MAX(a.id) FROM answer_log a WHERE a.telegram_id=p.telegram_id AND a.question_id=q.id)
-                LIMIT 1
-            """, (telegram_id, skip)).fetchone()
-    return get_question(row["id"]) if row else None
+        c.execute("BEGIN IMMEDIATE")
+        return _overview(c, telegram_id, now or utc_now())
+
+def get_blocker(telegram_id, sector, now=None):
+    return _blocker(get_overview(telegram_id, now), sector)
+
+def get_question_for_sector(telegram_id, sector, exclude_id=None, now=None):
+    """Sorteia um caso entre os de maior prioridade (data mais antiga) do setor.
+
+    O sorteio a cada atendimento é o embaralhamento: nada de ordem fica salvo.
+    `exclude_id` evita repetir o último caso exibido quando há outra opção.
+    """
+    with connect() as c:
+        cases = _eligible(c, telegram_id, sector, local_date(now or utc_now()))
+    cases = [case for case in cases if case[0] != exclude_id] or cases
+    if not cases:
+        return None
+    oldest = min(date_ for _, date_ in cases)
+    return get_question(random.choice([qid for qid, date_ in cases if date_ == oldest]))
 
 def get_progress(telegram_id, question_id):
     with connect() as c:
@@ -190,10 +261,11 @@ def get_progress(telegram_id, question_id):
     return dict(row) if row else None
 
 def record_answer(telegram_id, question_id, chosen_index, correct, now=None):
-    """Registra uma resposta e aplica o ciclo de revisão.
+    """Registra uma resposta e aplica a classificação dos casos.
 
-    "kind" do retorno: not_due (nada é gravado), learning (ainda sem acerto),
-    first_correct, review, discharge, maintenance (caso já em alta) ou relapse.
+    "kind" do retorno: "blocked" e "not_due" (nada é gravado), "first_correct"
+    (inicia o ciclo), "review", "discharge", "maintenance" (caso já em alta),
+    "recovery" (1º acerto na UTI), "wrong", "escalated" ou "relapse" (saiu da alta).
     """
     now = now or utc_now()
     today = local_date(now)
@@ -203,16 +275,24 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None):
                   (telegram_id, question_id))
         p = dict(c.execute("SELECT * FROM progress WHERE telegram_id=? AND question_id=?",
                            (telegram_id, question_id)).fetchone())
-        in_review = p["sector"] == "enfermaria" and p["next_review"] is not None
-        # Antes da data (ex.: botão de uma mensagem antiga) nada conta: nem XP, nem revisão.
-        if in_review and p["next_review"] > today.isoformat():
-            return {"kind": "not_due", "sector": p["sector"], "xp": 0, "next_review": p["next_review"],
-                    "review_stage": p["review_stage"]}
-        discharged_case = p["sector"] == "alta"
+        origin = p["sector"] if p["attempts"] else "admissao"
+        overview = _overview(c, telegram_id, now)
+        refusal = None
+        # Antes da data (ex.: botão de uma mensagem antiga) nada conta: nem XP, nem erro.
+        if origin not in ("admissao", "alta") and p["next_review"] > today.isoformat():
+            refusal = {"kind": "not_due", "next_review": p["next_review"]}
+        elif _blocker(overview, origin):
+            refusal = {"kind": "blocked", "blocker": _blocker(overview, origin)}
+        if refusal:
+            if not p["attempts"]:
+                c.execute("DELETE FROM progress WHERE telegram_id=? AND question_id=?",
+                          (telegram_id, question_id))
+            return {"sector": origin, "xp": 0, **refusal}
 
-        c.execute("""INSERT INTO answer_log(telegram_id, question_id, chosen_index, is_correct, answered_at)
-                     VALUES (?, ?, ?, ?, ?)""",
-                  (telegram_id, question_id, chosen_index, int(correct), now.strftime("%Y-%m-%d %H:%M:%S")))
+        c.execute("""INSERT INTO answer_log(telegram_id, question_id, chosen_index, is_correct, answered_at, sector)
+                     VALUES (?, ?, ?, ?, ?, ?)""",
+                  (telegram_id, question_id, chosen_index, int(correct),
+                   now.strftime("%Y-%m-%d %H:%M:%S"), origin))
         p["attempts"] += 1
         p["wrong"] += 0 if correct else 1
         p["correct"] += 1 if correct else 0
@@ -225,25 +305,58 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None):
                       (telegram_id, question_id, stage, int(correct), int(discharged),
                        today.isoformat(), now.isoformat()))
 
-        if not correct:
-            if in_review or discharged_case:
-                kind = "relapse"
-                # Erro em caso já em alta é registrado com etapa 0 (fora do ciclo).
-                log_review(p["review_stage"] + 1 if in_review else 0)
-                p.update(sector="uti", relapsed=1, review_stage=0, first_correct_at=None,
-                         next_review=None, discharged_at=None)
+        def after_days(days):
+            return (today + timedelta(days=days)).isoformat()
+
+        def move(sector):
+            # Cada entrada em um setor começa uma contagem nova.
+            p.update(sector=sector, sector_errors=0, uti_correct=0, review_stage=0, first_correct_at=None)
+
+        def start_cycle():
+            move("enfermaria")
+            p.update(first_correct_at=now.isoformat(), next_review=after_days(REVIEW_DAYS[0]))
+
+        in_cycle = origin == "enfermaria" and p["first_correct_at"] is not None
+        xp = 10 if correct else 0
+        if origin == "admissao":
+            if correct:
+                kind = "first_correct"
+                start_cycle()
             else:
-                kind = "learning"
-                # Recaída fica na UTI; antes do 1º acerto vale a regra original.
-                p["sector"] = "uti" if p["relapsed"] or p["wrong"] < 2 else "emergencia"
-        elif discharged_case:
-            kind = "maintenance"
-        elif in_review:
+                kind = "wrong"
+                move("enfermaria")
+                p["next_review"] = after_days(1)
+        elif origin == "alta":
+            if correct:
+                kind, xp = "maintenance", 0
+            else:
+                kind = "relapse"
+                log_review(0)  # etapa 0: fora do ciclo
+                move("enfermaria")
+                p.update(next_review=after_days(1), discharged_at=None)
+        elif not correct:
+            if in_cycle:
+                log_review(p["review_stage"] + 1)
+            kind = "wrong"
+            p["sector_errors"] += 1
+            p.update(review_stage=0, first_correct_at=None, uti_correct=0, next_review=after_days(1))
+            if origin in ESCALATION and p["sector_errors"] >= ERRORS_TO_ESCALATE:
+                kind = "escalated"
+                move(ESCALATION[origin])
+        elif origin == "uti":
+            p["uti_correct"] += 1
+            if p["uti_correct"] >= UTI_RECOVERIES:
+                kind = "first_correct"
+                start_cycle()
+            else:
+                kind = "recovery"
+                p["next_review"] = after_days(UTI_RECOVERY_INTERVAL)
+        elif in_cycle:
             stage = p["review_stage"] + 1
             p["review_stage"] = stage
             if stage >= len(REVIEW_DAYS):
                 kind = "discharge"
-                p.update(sector="alta", next_review=None, discharged_at=now.isoformat())
+                p.update(sector="alta", sector_errors=0, next_review=None, discharged_at=now.isoformat())
             else:
                 kind = "review"
                 first = local_date(datetime.fromisoformat(p["first_correct_at"]))
@@ -253,26 +366,38 @@ def record_answer(telegram_id, question_id, chosen_index, correct, now=None):
                     today + timedelta(days=REVIEW_DAYS[stage] - REVIEW_DAYS[stage - 1]),
                 ).isoformat()
             log_review(stage, discharged=kind == "discharge")
-        else:
+        elif origin == "enfermaria":
+            # Primeiro acerto de quem errou antes: a contagem do setor continua.
             kind = "first_correct"
-            p.update(sector="enfermaria", relapsed=0, review_stage=0, first_correct_at=now.isoformat(),
-                     next_review=(today + timedelta(days=REVIEW_DAYS[0])).isoformat())
+            p.update(first_correct_at=now.isoformat(), next_review=after_days(REVIEW_DAYS[0]))
+        else:  # acerto na Emergência
+            kind = "first_correct"
+            start_cycle()
 
-        xp = 10 if correct else 0
         c.execute("""UPDATE progress SET attempts=:attempts, wrong=:wrong, correct=:correct,
                      consecutive_correct=:consecutive_correct, last_result=:last_result, sector=:sector,
-                     next_review=:next_review, review_stage=:review_stage,
-                     first_correct_at=:first_correct_at, discharged_at=:discharged_at, relapsed=:relapsed
+                     next_review=:next_review, review_stage=:review_stage, sector_errors=:sector_errors,
+                     uti_correct=:uti_correct, first_correct_at=:first_correct_at, discharged_at=:discharged_at
                      WHERE telegram_id=:telegram_id AND question_id=:question_id""", p)
         c.execute("UPDATE users SET xp=xp+? WHERE telegram_id=?", (xp, telegram_id))
     return {"kind": kind, "sector": p["sector"], "xp": xp, "next_review": p["next_review"],
-            "review_stage": p["review_stage"]}
+            "review_stage": p["review_stage"], "sector_errors": p["sector_errors"],
+            "uti_correct": p["uti_correct"]}
 
-def next_review_date(telegram_id):
+def next_review_date(telegram_id, sector):
     with connect() as c:
         return c.execute("""SELECT MIN(p.next_review) FROM progress p JOIN questions q ON q.id=p.question_id
-                            WHERE p.telegram_id=? AND p.sector='enfermaria' AND q.active=1""",
-                         (telegram_id,)).fetchone()[0]
+                            WHERE p.telegram_id=? AND p.sector=? AND q.active=1""",
+                         (telegram_id, sector)).fetchone()[0]
+
+def get_schedule(telegram_id, now=None):
+    """Atendimentos futuros, agrupados por data e setor."""
+    with connect() as c:
+        return [dict(r) for r in c.execute("""
+            SELECT p.next_review, p.sector, COUNT(*) total FROM progress p JOIN questions q ON q.id=p.question_id
+            WHERE p.telegram_id=? AND p.sector!='alta' AND q.active=1 AND p.next_review>?
+            GROUP BY p.next_review, p.sector ORDER BY p.next_review, p.sector
+        """, (telegram_id, local_date(now or utc_now()).isoformat()))]
 
 def get_review_history(telegram_id, question_id):
     with connect() as c:
@@ -289,34 +414,34 @@ def get_stats(telegram_id, now=None):
             FROM progress p JOIN questions q ON q.id=p.question_id
             WHERE p.telegram_id=? AND p.attempts>0 GROUP BY q.subject ORDER BY q.subject
         """, (telegram_id,))]
-        sectors = {name: 0 for name in ("emergencia", "uti", "enfermaria", "alta")}
+        sectors = {name: 0 for name in ("uti", "emergencia", "enfermaria", "alta")}
         for r in c.execute("""SELECT sector, COUNT(*) total FROM progress
                               WHERE telegram_id=? AND attempts>0 GROUP BY sector""", (telegram_id,)):
             sectors[r["sector"]] = r["total"]
-        new = c.execute("""SELECT COUNT(*) FROM questions q WHERE q.active=1 AND NOT EXISTS (
-                               SELECT 1 FROM progress p WHERE p.question_id=q.id AND p.telegram_id=?)""",
-                        (telegram_id,)).fetchone()[0]
+        sectors["admissao"] = len(_eligible(c, telegram_id, "admissao", None))
         pending = [dict(r) for r in c.execute("""
-            SELECT q.id, q.subject, p.next_review, p.review_stage
+            SELECT q.id, q.subject, p.sector, p.next_review, p.review_stage, p.first_correct_at,
+                p.sector_errors, p.uti_correct
             FROM progress p JOIN questions q ON q.id=p.question_id
-            WHERE p.telegram_id=? AND p.sector='enfermaria' AND q.active=1 AND p.next_review<=?
-            ORDER BY p.next_review, q.id
+            WHERE p.telegram_id=? AND p.sector!='alta' AND p.attempts>0 AND q.active=1 AND p.next_review<=?
+            ORDER BY CASE p.sector WHEN 'uti' THEN 0 WHEN 'emergencia' THEN 1 ELSE 2 END, p.next_review, q.id
         """, (telegram_id, today))]
         discharges = [dict(r) for r in c.execute("""
             SELECT q.id, p.discharged_at FROM progress p JOIN questions q ON q.id=p.question_id
             WHERE p.telegram_id=? AND p.sector='alta' ORDER BY p.discharged_at DESC, q.id
         """, (telegram_id,))]
-    correct = sum(s["correct"] for s in subjects)
-    wrong = sum(s["wrong"] for s in subjects)
+        history = [dict(r) for r in c.execute("""
+            SELECT question_id, sector, is_correct, answered_at FROM answer_log
+            WHERE telegram_id=? ORDER BY id DESC LIMIT 10
+        """, (telegram_id,))]
     return {
         "xp": user["xp"] if user else 0,
         "answered": sum(s["answered"] for s in subjects),
-        "correct": correct,
-        "wrong": wrong,
+        "correct": sum(s["correct"] for s in subjects),
+        "wrong": sum(s["wrong"] for s in subjects),
         "subjects": subjects,
         "sectors": sectors,
-        "new": new,
         "pending": pending,
-        "next_review": next_review_date(telegram_id),
         "discharges": discharges,
+        "history": history,
     }
