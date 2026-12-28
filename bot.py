@@ -1,23 +1,38 @@
 import os
 import logging
+from datetime import date, datetime
 from html import escape
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes
 )
-from database import init_db, get_or_create_user, get_stats, get_question_for_sector, record_answer, get_question
+from database import (
+    DB_PATH, ERRORS_TO_ESCALATE, PRIORITY, QUOTAS, REVIEW_DAYS, UTI_RECOVERIES, init_db, get_or_create_user,
+    get_overview, get_blocker, get_stats, get_schedule, get_question_for_sector, record_answer,
+    get_question, get_progress, get_review_history, next_review_date, local_date
+)
 from seed import seed_questions
 
 logging.basicConfig(level=logging.INFO)
+# O httpx registra a URL de cada chamada, que contém o token do bot.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 LETTERS = ["A", "B", "C", "D", "E"]
 SECTORS = {
-    "emergencia": ("🚨 Emergência", "Questões inéditas, erros frequentes e casos prioritários."),
-    "uti": ("🫀 UTI", "Questões difíceis e conteúdos que exigem atenção."),
-    "enfermaria": ("🩺 Enfermaria", "Questões em consolidação e revisões programadas."),
-    "alta": ("🏆 Sala de Alta", "Questões dominadas, acertadas repetidamente.")
+    "uti": "🫀 UTI",
+    "emergencia": "🚨 Emergência",
+    "enfermaria": "🩺 Enfermaria",
+    "admissao": "🏥 Admissão",
+    "alta": "🏆 Sala de Alta",
+}
+SECTOR_INFO = {
+    "uti": f"sai com {UTI_RECOVERIES} acertos em datas diferentes",
+    "emergencia": "2 erros na Enfermaria",
+    "enfermaria": "erro na Admissão e revisões programadas",
+    "admissao": "questões inéditas",
+    "alta": f"{len(REVIEW_DAYS)} revisões corretas em datas diferentes, após o acerto inicial",
 }
 
 # Pistas por enunciado: orientam o raciocínio sem citar a alternativa correta.
@@ -44,160 +59,322 @@ def question_body(q):
         "\n".join(f"{LETTERS[i]}) {opt}" for i, opt in enumerate(q["options"]))
     )
 
-def main_menu():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚨 Emergência", callback_data="sector:emergencia"),
-         InlineKeyboardButton("🫀 UTI", callback_data="sector:uti")],
-        [InlineKeyboardButton("🩺 Enfermaria", callback_data="sector:enfermaria"),
-         InlineKeyboardButton("🏆 Sala de Alta", callback_data="sector:alta")],
-        [InlineKeyboardButton("📊 Meu prontuário", callback_data="stats")]
-    ])
+def format_date(value):
+    """Aceita data (AAAA-MM-DD) ou instante ISO; mostra no calendário local."""
+    day = local_date(datetime.fromisoformat(value)) if "T" in value else date.fromisoformat(value)
+    return day.strftime("%d/%m/%Y")
 
-def answer_keyboard(question_id):
-    # Cada alternativa é um botão; a resposta é validada no callback.
-    q = get_question(question_id)
+def percent(correct, wrong):
+    total = correct + wrong
+    return f"{100 * correct / total:.0f}%" if total else "—"
+
+def button(text, data):
+    return InlineKeyboardButton(text, callback_data=data)
+
+def home_keyboard():
+    return InlineKeyboardMarkup([[button("🏥 Central de Triagem", "home")]])
+
+def triage(user_id, name):
+    """Texto e botões da Central de Triagem, a tela principal."""
+    o = get_overview(user_id)
+    s = get_stats(user_id)
+    recommended = o["recommended"]
+    lines = [
+        "🏥 <b>HOSPITAL DAS QUESTÕES</b>", "<b>CENTRAL DE TRIAGEM</b>", "",
+        f"Olá, {escape(name)}. Bom plantão.", "",
+        f"🎯 <b>Prioridade agora: {SECTORS[recommended]}</b>" if recommended
+        else "🎯 <b>Nenhum atendimento pendente hoje.</b>",
+    ]
+    if recommended in QUOTAS and o["remaining"][recommended]:
+        lines.append(f"Atendimentos obrigatórios neste setor: {o['remaining'][recommended]}")
+    lines += ["", "<b>Casos pendentes</b>"]
+    lines += [f"{SECTORS[key]}: {o['pending'][key]}" for key in PRIORITY]
+    lines += [
+        "",
+        f"⭐ XP: {s['xp']}",
+        f"📋 Questões respondidas: {s['answered']}",
+        f"🎯 Aproveitamento: {percent(s['correct'], s['wrong'])}",
+    ]
+    rows = [[button(f"▶️ Atender: {SECTORS[recommended]}", "next")]] if recommended else []
+    rows += [
+        [button("📊 Meu Prontuário", "stats")],
+        [button("🏥 Consultar Setores", "sectors")],
+        [button("📅 Minha Programação", "schedule")],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+def sectors_screen(user_id):
+    o = get_overview(user_id)
+    s = get_stats(user_id)
+    lines = ["🏥 <b>SETORES DO HOSPITAL</b>", ""]
     rows = []
-    for idx, option in enumerate(q["options"]):
-        rows.append([InlineKeyboardButton(f"{LETTERS[idx]}) {option}", callback_data=f"answer:{question_id}:{idx}")])
-    return InlineKeyboardMarkup(rows)
+    for key, title in SECTORS.items():
+        locked = get_blocker(user_id, key)
+        count = (f"{s['sectors'][key]} em alta" if key == "alta"
+                 else f"{o['pending'][key]} pendente(s), {s['sectors'][key]} no setor")
+        lines.append(f"{'🔒 ' if locked else ''}<b>{title}</b>: {count}\n<i>{SECTOR_INFO[key]}</i>")
+        rows.append([button(f"{'🔒 ' if locked else ''}{title}", f"sector:{key}")])
+    rows.append([button("🏥 Central de Triagem", "home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def schedule_text(user_id):
+    o = get_overview(user_id)
+    lines = ["📅 <b>MINHA PROGRAMAÇÃO</b>", "", "<b>Sessão atual (ordem obrigatória)</b>"]
+    for key, quota in QUOTAS.items():
+        done, left = o["attended"][key], o["remaining"][key]
+        if left:
+            status = f"{done} de {done + left} atendido(s)"
+        elif done:
+            status = f"✅ cumprido ({done} atendido(s))"
+        else:
+            status = "sem pendências"
+        lines.append(f"{SECTORS[key]}: {status}")
+    locked = get_blocker(user_id, "admissao")
+    lines.append(f"{SECTORS['admissao']}: {'🔒 bloqueada' if locked else 'liberada'} "
+                 f"({o['pending']['admissao']} inédita(s))")
+    lines += ["", "<b>Próximas datas</b>"]
+    upcoming = get_schedule(user_id)
+    lines += [
+        f"• {format_date(item['next_review'])}: {SECTORS[item['sector']]}, {item['total']} caso(s)"
+        for item in upcoming[:12]
+    ] or ["Nada agendado."]
+    return "\n".join(lines)
+
+def case_status(item):
+    """Situação de um caso no seu setor, sem revelar respostas."""
+    if item["sector"] == "uti":
+        return f"recuperação {item['uti_correct']}/{UTI_RECOVERIES}"
+    if item["sector"] == "enfermaria" and item["first_correct_at"]:
+        return f"revisão {item['review_stage'] + 1}/{len(REVIEW_DAYS)}"
+    return f"erros no setor {item['sector_errors']}/{ERRORS_TO_ESCALATE}"
+
+def record_text(user_id):
+    """Texto (HTML) do prontuário, usado pelo botão e por /prontuario."""
+    s = get_stats(user_id)
+    lines = [
+        "📊 <b>MEU PRONTUÁRIO</b>", "",
+        f"⭐ XP total: {s['xp']}",
+        f"📋 Questões respondidas: {s['answered']}",
+        f"✅ Acertos: {s['correct']}",
+        f"❌ Erros: {s['wrong']}",
+        f"🎯 Aproveitamento: {percent(s['correct'], s['wrong'])}",
+        "", "<b>Por disciplina</b>",
+    ]
+    lines += [
+        f"• {escape(d['subject'])}: {d['answered']} questão(ões), {d['correct']} acerto(s), "
+        f"{d['wrong']} erro(s), {percent(d['correct'], d['wrong'])}"
+        for d in s["subjects"]
+    ] or ["Nenhuma questão respondida ainda."]
+    lines += ["", "<b>Casos por setor</b>"]
+    lines += [f"{title}: {s['sectors'][key]}" for key, title in SECTORS.items()]
+    lines += ["", f"<b>Revisões pendentes: {len(s['pending'])}</b>"]
+    lines += [
+        f"• Caso nº {item['id']} • {SECTORS[item['sector']]} • {case_status(item)}"
+        for item in s["pending"][:10]
+    ]
+    if len(s["pending"]) > 10:
+        lines.append(f"… e mais {len(s['pending']) - 10}.")
+    if s["history"]:
+        lines += ["", "<b>Últimos atendimentos</b>"]
+        for item in s["history"]:
+            moment = datetime.fromisoformat(item["answered_at"] + "+00:00").isoformat()
+            where = f" • {SECTORS[item['sector']]}" if item["sector"] else ""
+            lines.append(f"• {format_date(moment)} • Caso nº {item['question_id']}{where} • "
+                         f"{'✅' if item['is_correct'] else '❌'}")
+    if s["discharges"]:
+        lines += ["", "<b>Altas</b>"]
+        for item in s["discharges"][:10]:
+            when = format_date(item["discharged_at"]) if item["discharged_at"] else "pela regra anterior"
+            lines.append(f"• Caso nº {item['id']}: {when}")
+        if len(s["discharges"]) > 10:
+            lines.append(f"… e mais {len(s['discharges']) - 10}.")
+    return "\n".join(lines)
+
+def case_header(user_id, question_id):
+    """Situação do caso antes de responder (revisão, UTI ou alta)."""
+    p = get_progress(user_id, question_id)
+    if not p:
+        return ""
+    if p["sector"] != "alta":
+        status = case_status(p)
+        return f"🔁 {status[0].upper()}{status[1:]}\n"
+    if not p["discharged_at"]:
+        return "🏆 Alta concedida pela regra anterior\n"
+    dates = [format_date(r["review_date"]) for r in get_review_history(user_id, question_id) if r["is_correct"]]
+    return (f"🏆 Alta em {format_date(p['discharged_at'])}\n"
+            f"Revisões corretas: {', '.join(dates[-len(REVIEW_DAYS):])}\n")
+
+def blocked_screen(sector, blocker):
+    return (
+        f"🔒 <b>{SECTORS[sector]} ainda não está liberado.</b>\n\n"
+        f"Cumpra antes o atendimento prioritário: <b>{SECTORS[blocker]}</b>.",
+        InlineKeyboardMarkup([
+            [button(f"▶️ Atender: {SECTORS[blocker]}", f"sector:{blocker}")],
+            [button("🏥 Central de Triagem", "home")],
+        ]),
+    )
+
+async def edit(query, text, markup):
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+
+async def send_triage(update):
     user = update.effective_user
     get_or_create_user(user.id, user.first_name or "Estudante")
-    await update.message.reply_text(
-        "🏥 *HOSPITAL DAS QUESTÕES*\n\nBem-vindo ao seu centro de treinamento em Fisioterapia!\n\n"
-        "Escolha um setor para iniciar seu plantão. Cada questão é um caso clínico; "
-        "se errar, receberá uma pista e deverá tentar novamente antes de avançar.",
-        parse_mode="Markdown", reply_markup=main_menu()
-    )
+    text, markup = triage(user.id, user.first_name or "Estudante")
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send_triage(update)
 
 async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🏥 Selecione o setor do hospital:", reply_markup=main_menu())
+    await send_triage(update)
 
-async def show_question(query, user_id, sector, context, exclude_id=None):
-    q = get_question_for_sector(user_id, sector, exclude_id)
-    if not q:
-        await query.edit_message_text(
-            f"{SECTORS[sector][0]}\n\nNão há {'outras ' if exclude_id else ''}questões neste setor no momento.\n"
-            "Novos casos serão adicionados ao banco de questões.",
-            reply_markup=main_menu()
-        )
+async def show_question(query, user_id, sector, context):
+    blocker = get_blocker(user_id, sector)
+    if blocker:
+        await edit(query, *blocked_screen(sector, blocker))
         return
-    context.user_data["active_question"] = q["id"]
-    context.user_data["active_sector"] = sector
+    q = get_question_for_sector(user_id, sector, context.user_data.get("last_question"))
+    if not q:
+        upcoming = next_review_date(user_id, sector) if sector in QUOTAS else None
+        detail = f"\nPróximo atendimento: {format_date(upcoming)}." if upcoming else ""
+        rows = []
+        if get_overview(user_id)["recommended"]:
+            rows.append([button("▶️ Seguir para a prioridade", "next")])
+        rows.append([button("🏥 Central de Triagem", "home")])
+        await edit(query, f"{SECTORS[sector]}\n\nSem casos pendentes neste setor.{detail}",
+                   InlineKeyboardMarkup(rows))
+        return
+    context.user_data["last_question"] = q["id"]
     text = (
-        f"{SECTORS[sector][0]}\n"
-        f"{question_body(q)}"
+        f"<b>{SECTORS[sector]}</b>\n"
+        f"{case_header(user_id, q['id'])}"
+        f"{escape(question_body(q))}"
         "\n\n🩺 Qual é sua conduta?"
     )
-    # Respostas por botões ficam em uma mensagem separada para evitar duplicar opções.
-    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{LETTERS[i]}) {option[:55]}", callback_data=f"answer:{q['id']}:{i}")]
-        for i, option in enumerate(q["options"])
+    rows = [[button(f"{LETTERS[i]}) {option[:55]}", f"answer:{q['id']}:{i}")]
+            for i, option in enumerate(q["options"])]
+    rows.append([button("🏥 Central de Triagem", "home")])
+    await edit(query, text, InlineKeyboardMarkup(rows))
+
+def destination(result):
+    """Para onde o caso foi e quando volta."""
+    kind = result["kind"]
+    lines = [f"🗂️ Destino do caso: <b>{SECTORS[result['sector']]}</b>"]
+    if kind == "discharge":
+        lines.append(f"🎓 {len(REVIEW_DAYS)} revisões corretas em datas diferentes: <b>alta concedida hoje.</b>")
+    elif kind == "maintenance":
+        lines.append("🏆 Caso já em alta (prática sem XP).")
+    else:
+        if kind == "review":
+            lines.append(f"📅 Revisão {result['review_stage']} de {len(REVIEW_DAYS)} registrada.")
+        elif kind == "recovered":
+            lines.append(f"✅ Recuperação concluída: {UTI_RECOVERIES} acertos em datas diferentes. "
+                         f"Para a alta ainda faltam {len(REVIEW_DAYS)} revisões.")
+        elif kind == "recovery":
+            lines.append(f"🫀 Recuperação {result['uti_correct']} de {UTI_RECOVERIES}.")
+        elif kind == "escalated":
+            lines.append(f"⚠️ {ERRORS_TO_ESCALATE} erros no setor anterior: o caso subiu de prioridade.")
+        lines.append(f"📅 Volta em {format_date(result['next_review'])}")
+    return "\n".join(lines)
+
+async def answer_case(query, user_id, qid, answer):
+    q = get_question(qid)
+    if not q or not 0 <= answer < len(q["options"]):
+        await edit(query, "Este caso não está disponível.", home_keyboard())
+        return
+
+    correct = answer == q["correct_index"]
+    result = record_answer(user_id, qid, answer, correct)
+    if result["kind"] == "not_due":
+        await edit(query,
+                   f"⏳ O caso nº {qid} está programado para {format_date(result['next_review'])}.\n"
+                   "Esta resposta não foi registrada.", home_keyboard())
+        return
+    if result["kind"] == "blocked":
+        await edit(query, *blocked_screen(result["sector"], result["blocker"]))
+        return
+
+    if correct:
+        message = (
+            "✅ <b>CONDUTA CORRETA!</b>\n\n"
+            f"Resposta correta: <b>{LETTERS[answer]}) {escape(q['options'][answer])}</b>\n\n"
+            f"📚 <b>Explicação:</b>\n{escape(q['explanation'])}\n\n"
+            f"⭐ +{result['xp']} XP\n"
+            f"{destination(result)}"
+        )
+    else:
+        # Nunca incluir aqui o gabarito nem q["explanation"].
+        reason = DISTRACTOR_OVERRIDES.get((q["statement"], answer), q["distractor_explanations"][answer])
+        message = (
+            "🚨 <b>CONDUTA INCORRETA</b>\n\n"
+            f"{escape(question_body(q))}\n\n"
+            f"🔎 <b>Por que a alternativa {LETTERS[answer]} não é adequada?</b>\n{escape(reason)}\n\n"
+            f"💡 <b>Pista:</b>\n{escape(HINTS.get(q['statement'], DEFAULT_HINT))}\n\n"
+            f"{destination(result)}"
+        )
+    await edit(query, message, InlineKeyboardMarkup([
+        [button("➡️ Próximo caso", "next")],
+        [button("🏥 Central de Triagem", "home")],
     ]))
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     user_id = query.from_user.id
+    name = query.from_user.first_name or "Estudante"
     data = query.data
-
-    if data == "stats":
-        s = get_stats(user_id)
-        await query.edit_message_text(
-            "📊 *PRONTUÁRIO DO ESTUDANTE*\n\n"
-            f"⭐ XP: {s['xp']}\n"
-            f"✅ Acertos: {s['correct']}\n"
-            f"❌ Erros: {s['wrong']}\n"
-            f"🏆 Questões na Sala de Alta: {s['discharged']}\n"
-            f"🛏️ Questões em acompanhamento: {s['active']}",
-            parse_mode="Markdown", reply_markup=main_menu()
-        )
-        return
-
-    if data.startswith("sector:"):
-        sector = data.split(":", 1)[1]
-        await show_question(query, user_id, sector, context)
-        return
-
-    if data.startswith("next:"):
-        # O botão leva o id do caso recém-acertado, para não repeti-lo.
-        _, sector, previous_id = data.split(":")
-        await show_question(query, user_id, sector, context, exclude_id=int(previous_id))
-        return
-
-    if data.startswith("answer:"):
-        _, qid, answer = data.split(":")
-        qid, answer = int(qid), int(answer)
-        q = get_question(qid)
-        if not q:
-            await query.edit_message_text("Este caso não está disponível.", reply_markup=main_menu())
-            return
-
-        correct = answer == q["correct_index"]
-        result = record_answer(user_id, qid, answer, correct)
-        if not correct:
-            # Nunca incluir aqui o gabarito nem q["explanation"].
-            # A contagem também evita que o Telegram recuse uma edição idêntica
-            # quando o estudante repete a mesma alternativa.
-            attempts = context.user_data.setdefault("wrong_attempts", {})
-            attempts[qid] = attempts.get(qid, 0) + 1
-            reason = DISTRACTOR_OVERRIDES.get((q["statement"], answer), q["distractor_explanations"][answer])
-            feedback = (
-                "🚨 <b>CONDUTA INCORRETA — CASO NÃO LIBERADO</b>\n\n"
-                f"{escape(question_body(q))}\n\n"
-                f"🔎 <b>Por que a alternativa {LETTERS[answer]} não é adequada?</b>\n{escape(reason)}\n\n"
-                f"💡 <b>Pista:</b>\n{escape(HINTS.get(q['statement'], DEFAULT_HINT))}\n\n"
-                f"🔁 Tentativa incorreta nº {attempts[qid]}. O caso permanece em atendimento. Tente novamente:"
-            )
-            await query.edit_message_text(feedback, parse_mode="HTML", reply_markup=answer_keyboard(qid))
-        else:
-            sector_now = result["sector"]
-            xp = result["xp"]
-            context.user_data.get("wrong_attempts", {}).pop(qid, None)
-            message = (
-                "✅ <b>CONDUTA CORRETA!</b>\n\n"
-                f"Resposta correta: <b>{LETTERS[answer]}) {escape(q['options'][answer])}</b>\n\n"
-                f"📚 <b>Explicação:</b>\n{escape(q['explanation'])}\n\n"
-                f"⭐ +{xp} XP\n"
-                f"🗂️ Destino do caso: <b>{SECTORS[sector_now][0]}</b>\n\n"
-                "O caso foi registrado no seu prontuário."
-            )
-            await query.edit_message_text(
-                message, parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("➡️ Próximo caso", callback_data=f"next:{context.user_data.get('active_sector', 'emergencia')}:{qid}")],
-                    [InlineKeyboardButton("🏥 Menu principal", callback_data="home")]
-                ])
-            )
-        return
+    get_or_create_user(user_id, name)
 
     if data == "home":
-        await query.edit_message_text("🏥 Escolha seu próximo setor:", reply_markup=main_menu())
+        await edit(query, *triage(user_id, name))
+    elif data == "stats":
+        await edit(query, record_text(user_id), home_keyboard())
+    elif data == "sectors":
+        await edit(query, *sectors_screen(user_id))
+    elif data == "schedule":
+        await edit(query, schedule_text(user_id), home_keyboard())
+    elif data == "next" or data.startswith("next:"):
+        # "next:..." vem de mensagens enviadas pela versão anterior.
+        recommended = get_overview(user_id)["recommended"]
+        if recommended:
+            await show_question(query, user_id, recommended, context)
+        else:
+            await edit(query, *triage(user_id, name))
+    elif data.startswith("sector:") and data.split(":", 1)[1] in SECTORS:
+        await show_question(query, user_id, data.split(":", 1)[1], context)
+    elif data.startswith("answer:"):
+        _, qid, answer = data.split(":")
+        await answer_case(query, user_id, int(qid), int(answer))
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/start — iniciar o hospital\n/menu — abrir setores\n/prontuario — ver desempenho\n\n"
+        "/start ou /menu — Central de Triagem\n/prontuario — ver desempenho\n\n"
         "MVP: banco inicial demonstrativo. Questões reais e referências serão adicionadas e revisadas antes do uso para estudo."
     )
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    s = get_stats(update.effective_user.id)
-    await update.message.reply_text(
-        f"📊 Seu prontuário\nXP: {s['xp']}\nAcertos: {s['correct']}\nErros: {s['wrong']}\nAltas: {s['discharged']}"
-    )
+    user = update.effective_user
+    get_or_create_user(user.id, user.first_name or "Estudante")
+    await update.message.reply_text(record_text(user.id), parse_mode="HTML", reply_markup=home_keyboard())
 
-def run():
-    if not TOKEN:
-        raise RuntimeError("Defina a variável TELEGRAM_BOT_TOKEN com o token do BotFather.")
-    init_db()
-    seed_questions()
-    app = Application.builder().token(TOKEN).build()
+def register_handlers(app):
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("prontuario", stats_command))
     app.add_handler(CallbackQueryHandler(callbacks))
+
+def run():
+    if not TOKEN:
+        raise RuntimeError("Defina a variável TELEGRAM_BOT_TOKEN com o token do BotFather.")
+    if os.getenv("RAILWAY_ENVIRONMENT_ID") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
+        log.warning("SEM VOLUME PERSISTENTE: o banco SQLite será apagado na próxima implantação.")
+    init_db()
+    seed_questions()
+    log.info("Banco SQLite: %s (volume: %s)", DB_PATH, os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "nenhum")
+    app = Application.builder().token(TOKEN).build()
+    register_handlers(app)
     log.info("Hospital das Questões iniciado.")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
